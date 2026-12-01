@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  RELEASE_VERSION: v1.2.1
+  RELEASE_VERSION: v1.2.2
   KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
   KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
 
@@ -73,7 +73,7 @@ jobs:
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
-          name: "${{ github.ref_name }} — AppHub Backup"
+          name: "${{ github.ref_name }} — Fix consumi in background"
           generate_release_notes: true
           files: lowfreqhunter.apk
 
