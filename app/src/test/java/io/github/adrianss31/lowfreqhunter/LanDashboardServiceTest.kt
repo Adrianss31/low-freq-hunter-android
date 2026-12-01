@@ -48,4 +48,32 @@ class LanDashboardServiceTest {
         assertTrue(runCatching { URL("http://127.0.0.1:$port/api/state?k=destroy-test").openConnection().apply { connectTimeout=300;readTimeout=300 }.getInputStream().close() }.isFailure)
         MonitorBus.state.value=MonitorBus.State()
     }
+    @Test fun staysAliveOnlyWhenForegroundOrRecordingAndHoldsNoWakeLock() {
+        val port=ServerSocket(0).use { it.localPort }
+        val controller=Robolectric.buildService(LanDashboardService::class.java).create()
+        val service=controller.get()
+        try {
+            LanDashboardService.setAppInForeground(false)
+            MonitorBus.state.value=MonitorBus.State(running=false)
+            assertFalse(LanDashboardService.shouldStayAlive())
+
+            LanDashboardService.setAppInForeground(true)
+            assertTrue(LanDashboardService.shouldStayAlive())
+
+            val wakeBefore=org.robolectric.shadows.ShadowPowerManager.getLatestWakeLock()
+            service.configure(AppSettings(lan=LanCfg(true,port,"idle-test")))
+            assertSame(wakeBefore, org.robolectric.shadows.ShadowPowerManager.getLatestWakeLock())
+
+            LanDashboardService.setAppInForeground(false)
+            MonitorBus.state.value=MonitorBus.State(running=true,mode="rec")
+            assertTrue(LanDashboardService.shouldStayAlive())
+
+            MonitorBus.state.value=MonitorBus.State(running=false,mode="")
+            assertFalse(LanDashboardService.shouldStayAlive())
+        } finally {
+            LanDashboardService.setAppInForeground(false)
+            controller.destroy()
+            MonitorBus.state.value=MonitorBus.State()
+        }
+    }
 }

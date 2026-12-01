@@ -210,11 +210,6 @@ class MonitorService : Service() {
         recorder = rec
         evCount = rec?.eventsCount?.value ?: 0
 
-        // Il server ha un servizio separato: rimane consultabile anche dopo REC.
-        if (settings.lan.enabled && settings.lan.token.isNotBlank()) {
-            runCatching { LanDashboardService.sync(this) }.onFailure { MonitorBus.lanError.value = "Dashboard PC non avviata: ${it.message}" }
-        }
-
         MonitorBus.resetSession()
         if (resume != null) preloadSession(dao, resume.id)
         MonitorBus.state.update { old -> MonitorBus.State(
@@ -225,6 +220,11 @@ class MonitorService : Service() {
             audioSource = cap.sourceName,
             lanUrl = old.lanUrl,
         ) }
+
+        // Dashboard PC attiva durante la registrazione (si spegne allo stop se l'app è in background).
+        if (settings.lan.enabled && settings.lan.token.isNotBlank()) {
+            runCatching { LanDashboardService.sync(this) }.onFailure { MonitorBus.lanError.value = "Dashboard PC non avviata: ${it.message}" }
+        }
 
         val eng = NightEngine(cfg, sink)
         engine = eng
@@ -554,6 +554,7 @@ class MonitorService : Service() {
         finishRecorder()
         MonitorBus.spectrum.value = null
         MonitorBus.state.update { it.copy(running = false, mode = "", activeBands = emptyMap(), levels = emptyMap(), vibDb = null) }
+        LanDashboardService.stopIfIdle(this)
         wakeLock?.release()
         wakeLock = null
         instance = null

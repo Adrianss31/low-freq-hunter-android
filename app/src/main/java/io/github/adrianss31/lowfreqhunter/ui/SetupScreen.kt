@@ -326,7 +326,7 @@ fun SetupScreen() {
                     divider = false,
                 ) { RowCta("CONTROLLA") { AppUpdater.check(ctx) } }
             }
-            SettingRow("Monitor dal PC", "Consultabile anche dopo lo stop · disattiva per chiudere il server") {
+            SettingRow("Monitor dal PC", "Attivo durante REC o con app aperta · si spegne in background") {
                 LfhSwitch(s.lan.enabled) {
                     set {
                         val token = it.lan.token.ifBlank { randomToken() }
@@ -339,7 +339,7 @@ fun SetupScreen() {
                 SettingRow(
                     url?.removePrefix("http://")?.substringBefore("/") ?: if(lanError!=null) "Dashboard non disponibile" else "Collegamento in attesa",
                     if (url == null) lanError ?: "Collega il telefono alla rete di casa"
-                    else "Server attivo anche con REC fermo · accesso con token",
+                    else "Server attivo con app aperta o REC in corso · accesso con token",
                 ) {
                     if (url != null) RowCta("COPIA") {
                         copyText(ctx, url)

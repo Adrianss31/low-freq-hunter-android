@@ -44,10 +44,16 @@ class MainActivity : ComponentActivity() {
         Typefaces.init(this)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                SettingsRepo.get(this@MainActivity).flow.map { it.lan }.distinctUntilChanged().collect { lan ->
-                    if (lan.enabled && lan.token.isNotBlank()) runCatching { LanDashboardService.sync(this@MainActivity) }
-                        .onFailure { MonitorBus.lanError.value = "Dashboard PC non avviata: ${it.message}" }
-                    else LanDashboardService.stop(this@MainActivity)
+                LanDashboardService.setAppInForeground(true)
+                try {
+                    SettingsRepo.get(this@MainActivity).flow.map { it.lan }.distinctUntilChanged().collect { lan ->
+                        if (lan.enabled && lan.token.isNotBlank()) runCatching { LanDashboardService.sync(this@MainActivity) }
+                            .onFailure { MonitorBus.lanError.value = "Dashboard PC non avviata: ${it.message}" }
+                        else LanDashboardService.stop(this@MainActivity)
+                    }
+                } finally {
+                    LanDashboardService.setAppInForeground(false)
+                    LanDashboardService.stopIfIdle(this@MainActivity)
                 }
             }
         }

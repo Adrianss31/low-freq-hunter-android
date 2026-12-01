@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import io.github.adrianss31.lowfreqhunter.MainActivity
@@ -15,14 +14,18 @@ import io.github.adrianss31.lowfreqhunter.server.LanServer
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.update
 
-/** Optional LAN access has its own lifetime and never opens the microphone. */
+/** Optional LAN access: active while recording or while the app UI is in foreground. */
 class LanDashboardService : Service() {
     companion object {
         private const val CHANNEL="lan-dashboard"
         private const val NOTIFICATION=2
-        private const val LOCK_MS=10*60*1000L
+        @Volatile private var appInForeground=false
+        fun setAppInForeground(active: Boolean) { appInForeground=active }
+        fun isAppInForeground(): Boolean = appInForeground
+        fun shouldStayAlive(): Boolean = appInForeground || MonitorBus.state.value.running
         fun sync(ctx: Context) { ContextCompat.startForegroundService(ctx,Intent(ctx,LanDashboardService::class.java)) }
         fun stop(ctx: Context) { ctx.stopService(Intent(ctx,LanDashboardService::class.java)) }
+        fun stopIfIdle(ctx: Context) { if(!shouldStayAlive()) stop(ctx) }
     }
     private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     private var server: LanServer?=null
@@ -31,7 +34,6 @@ class LanDashboardService : Service() {
     private var observing=false
     private var destroyed=false
     private var wifi: android.net.wifi.WifiManager.WifiLock?=null
-    private var wake: PowerManager.WakeLock?=null
 
     private val networkCallback=object : android.net.ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: android.net.Network) { updateUrl() }
@@ -53,17 +55,15 @@ class LanDashboardService : Service() {
         }
     }
     override fun onStartCommand(intent: Intent?,flags: Int,startId: Int): Int {
+        if(!shouldStayAlive()) {
+            closeServer();stopForeground(STOP_FOREGROUND_REMOVE);stopSelf()
+            return START_NOT_STICKY
+        }
         if(!observing) {
             observing=true
             scope.launch { SettingsRepo.get(this@LanDashboardService).flow.collect { configure(it) } }
-            scope.launch {
-                while(isActive) {
-                    delay(5*60*1000L)
-                    synchronized(this@LanDashboardService) { if(server!=null) wake?.acquire(LOCK_MS) }
-                }
-            }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
     @Synchronized internal fun configure(settings: AppSettings) {
         if(destroyed)return
@@ -80,9 +80,6 @@ class LanDashboardService : Service() {
             server=srv;bound=settings.lan
             val wm=applicationContext.getSystemService(WIFI_SERVICE) as android.net.wifi.WifiManager
             wifi=wm.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF,"lfh:dashboard").also { it.setReferenceCounted(false);it.acquire() }
-            wake=(getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"lfh:dashboard").also {
-                it.setReferenceCounted(false);it.acquire(LOCK_MS)
-            }
             MonitorBus.lanError.value=null
             updateUrl()
         }.onFailure {
@@ -95,7 +92,7 @@ class LanDashboardService : Service() {
         val url=bound?.let { b -> LanServer.deviceIp()?.let { "http://$it:${b.port}/?k=${b.token}" } }
         MonitorBus.state.update { it.copy(lanUrl=url) }
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIFICATION,
-            notification(if(url!=null) "Disponibile anche con REC fermo · porta ${bound?.port}" else "Collega il telefono alla rete di casa"))
+            notification(if(url!=null) "Attiva con app aperta o REC · porta ${bound?.port}" else "Collega il telefono alla rete di casa"))
     }
     private fun notification(text: String): Notification = NotificationCompat.Builder(this,CHANNEL)
         .setSmallIcon(android.R.drawable.ic_menu_view).setContentTitle("Low-Freq Hunter · Monitor dal PC")
@@ -105,7 +102,6 @@ class LanDashboardService : Service() {
     @Synchronized private fun closeServer() {
         server?.stop();server=null;bound=null
         wifi?.let { if(it.isHeld) it.release() };wifi=null
-        wake?.let { if(it.isHeld) it.release() };wake=null
         MonitorBus.state.update { it.copy(lanUrl=null) }
     }
     @Synchronized override fun onDestroy() {
