@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  RELEASE_VERSION: v1.3.0
+  RELEASE_VERSION: v1.4.0
   KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
   KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
 
@@ -73,7 +73,7 @@ jobs:
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
-          name: "${{ github.ref_name }} — Analisi automatica, Dossier LLM v2 e Cercatore live"
+          name: "${{ github.ref_name }} — Download completi e Dossier LLM da web"
           generate_release_notes: true
           files: lowfreqhunter.apk
 
