@@ -8,6 +8,7 @@ import io.github.adrianss31.lowfreqhunter.data.CalibCfg
 import io.github.adrianss31.lowfreqhunter.data.EventEntity
 import io.github.adrianss31.lowfreqhunter.data.Exporter
 import io.github.adrianss31.lowfreqhunter.data.LfhDao
+import io.github.adrianss31.lowfreqhunter.data.LlmExporter
 import io.github.adrianss31.lowfreqhunter.data.MarkerEntity
 import io.github.adrianss31.lowfreqhunter.data.SampleEntity
 import io.github.adrianss31.lowfreqhunter.data.SessionBundle
@@ -29,6 +30,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import java.io.File
+import java.io.FileInputStream
+import java.time.Instant
 import java.util.Base64
 import kotlin.math.roundToInt
 
@@ -77,6 +81,7 @@ class LanServer(
     private val nights = NightData(ctx, dao)
     private val b64 = Base64.getEncoder()
     private val jsonCodec = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val prettyJson = Json { prettyPrint = true; ignoreUnknownKeys = true; encodeDefaults = true }
 
     override fun serve(session: IHTTPSession): Response {
         val uri = session.uri
@@ -103,6 +108,29 @@ class LanServer(
                     val date=nightDate(session.parms["date"],period)
                     download(nights.eventsCsv(date,period), "text/csv", "LFH_${date}_${if(period==DashboardPeriod.DAY)"giorno_" else ""}eventi.csv")
                 }
+                uri == "/api/night/dossier.zip" -> {
+                    val period = DashboardPeriod.parse(session.parms["period"])
+                    val date = nightDate(session.parms["date"], period)
+                    val ids = nights.sessionIds(date, period).take(31)
+                    if (ids.isEmpty()) text(Response.Status.NOT_FOUND, "Nessuna sessione nel periodo selezionato")
+                    else {
+                        val raw = boolParam(session.parms["raw"], true)
+                        val audio = boolParam(session.parms["audio"], true)
+                        val suffix = if (period == DashboardPeriod.DAY) "giorno_" else ""
+                        dossierDownload(ids, raw, audio, "LFH_${date}_${suffix}dossier_LLM.zip")
+                    }
+                }
+                uri == "/api/dossier.zip" -> {
+                    val ids = (session.parms["ids"] ?: "")
+                        .split(",")
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .distinct()
+                    require(ids.isNotEmpty() && ids.size <= 31) { "Specifica da 1 a 31 sessioni (parametro ids)" }
+                    val raw = boolParam(session.parms["raw"], true)
+                    val audio = boolParam(session.parms["audio"], true)
+                    dossierDownload(ids, raw, audio, "LFH_dossier_LLM_${ids.size}sessioni.zip")
+                }
                 uri == "/api/night/levels" -> {
                     val period=DashboardPeriod.parse(session.parms["period"])
                     val date = nightDate(session.parms["date"],period)
@@ -121,7 +149,7 @@ class LanServer(
                 uri == "/api/settings" && session.method == Method.GET -> json(apiSettingsGet())
                 uri == "/api/settings" && session.method == Method.POST -> apiSettingsPost(session)
                 uri == "/api/marker" && session.method == Method.POST -> apiMarker()
-                uri.startsWith("/api/session/") -> storedSession(uri)
+                uri.startsWith("/api/session/") -> storedSession(uri, session.parms)
                 else -> text(Response.Status.NOT_FOUND, "not found")
             }
         } catch (e: IllegalArgumentException) {
@@ -177,6 +205,11 @@ class LanServer(
             st.vibDb?.let { put("vibDb", round1(it)) }
             putJsonObject("levels") {
                 for ((k, v) in st.levels) put(k, round1(v))
+            }
+            if (st.prominences.isNotEmpty()) {
+                putJsonObject("prominences") {
+                    for ((k, v) in st.prominences) put(k, round1(v))
+                }
             }
             putJsonObject("activeBands") {
                 for ((k, since) in st.activeBands) put(k, since)
@@ -244,6 +277,7 @@ class LanServer(
         val all: List<SessionEntity> = runBlocking { dao.sessionsList() }
         return buildJsonArray {
             for (s in all) {
+                val clips = runBlocking { dao.clips(s.id) }
                 add(
                     buildJsonObject {
                         put("id", s.id)
@@ -253,9 +287,19 @@ class LanServer(
                         put("lastT", s.lastT)
                         put("eventsCount", s.eventsCount)
                         put("markersCount", s.markersCount)
+                        put("clipsCount", clips.size)
                         put("audioSource", s.audioSource)
                         put("recovered", s.recovered)
                         put("live", s.id == open)
+                        putJsonArray("clips") {
+                            for (c in clips) {
+                                add(buildJsonObject {
+                                    put("id", c.id)
+                                    put("t", c.t)
+                                    put("band", c.band)
+                                })
+                            }
+                        }
                     },
                 )
             }
@@ -358,10 +402,27 @@ class LanServer(
         return json("""{"ok":true}""")
     }
 
-    private fun storedSession(uri: String): Response {
-        // /api/session/<id>[.json | /eventi.csv | /campioni.csv]
+    private fun storedSession(uri: String, parms: Map<String, String>): Response {
+        // /api/session/<id>[.json | /eventi.csv | /campioni.csv | /spettrogramma.csv | /analisi.json | /report.png | /dossier.zip | /clip/<clipId>.wav]
         val rest = uri.removePrefix("/api/session/")
+        val clipIdx = rest.indexOf("/clip/")
+        if (clipIdx > 0 && rest.endsWith(".wav")) {
+            val id = rest.substring(0, clipIdx)
+            val clipId = rest.substring(clipIdx + 6, rest.length - 4)
+            val b = runBlocking { SessionBundle.load(dao, id) } ?: return text(Response.Status.NOT_FOUND, "sessione sconosciuta")
+            val clip = b.clips.firstOrNull { it.id == clipId } ?: return text(Response.Status.NOT_FOUND, "clip sconosciuta")
+            val file = File(clip.path)
+            if (!file.exists() || !file.isFile) return text(Response.Status.NOT_FOUND, "file clip non trovato")
+            val fname = "${Exporter.baseName(b)}_${clip.band}_${clip.t}.wav"
+            return newFixedLengthResponse(Response.Status.OK, "audio/wav", FileInputStream(file), file.length()).apply {
+                addHeader("Content-Disposition", "attachment; filename=\"$fname\"")
+                addHeader("Cache-Control", "no-store")
+            }
+        }
         val (id, kind) = when {
+            rest.endsWith("/dossier.zip") -> Pair(rest.removeSuffix("/dossier.zip"), "dossier")
+            rest.endsWith("/analisi.json") -> Pair(rest.removeSuffix("/analisi.json"), "analysis")
+            rest.endsWith("/spettrogramma.csv") -> Pair(rest.removeSuffix("/spettrogramma.csv"), "spec")
             rest.endsWith("/report.png") -> Pair(rest.removeSuffix("/report.png"), "png")
             rest.endsWith(".json") -> Pair(rest.removeSuffix(".json"), "json")
             rest.endsWith("/eventi.csv") -> Pair(rest.removeSuffix("/eventi.csv"), "ecsv")
@@ -383,16 +444,62 @@ class LanServer(
         }
         val b = runBlocking { SessionBundle.load(dao, id) } ?: return text(Response.Status.NOT_FOUND, "sessione sconosciuta")
         return when (kind) {
+            "dossier" -> {
+                val raw = boolParam(parms["raw"], true)
+                val audio = boolParam(parms["audio"], true)
+                dossierDownload(listOf(id), raw, audio, "${Exporter.baseName(b)}_dossier_LLM.zip")
+            }
+            "analysis" -> download(prettyJson.encodeToString(b.analysis), "application/json", "${Exporter.baseName(b)}_analisi.json")
+            "spec" -> {
+                val csv = buildString {
+                    append("\"utc\",\"bins_64_unsigned_20_200_hz\"\n")
+                    b.slices.forEach { sl ->
+                        append("\"${Instant.ofEpochSecond(sl.t)}\",\"${sl.bins.joinToString(" ") { x -> (x.toInt() and 255).toString() }}\"\n")
+                    }
+                }
+                download(csv, "text/csv", "${Exporter.baseName(b)}_spettrogramma.csv")
+            }
             "png" -> {
-                val bytes=Exporter.reportPng(b)
-                newFixedLengthResponse(Response.Status.OK,"image/png",bytes.inputStream(),bytes.size.toLong()).apply {
+                val bytes = Exporter.reportPng(b, calibProvider())
+                newFixedLengthResponse(Response.Status.OK, "image/png", bytes.inputStream(), bytes.size.toLong()).apply {
                     addHeader("Content-Disposition", "attachment; filename=\"${Exporter.baseName(b)}_report.png\"")
                     addHeader("Cache-Control", "no-store")
                 }
             }
-            "json" -> download(Exporter.json(b), "application/json", "${Exporter.baseName(b)}.json")
+            "json" -> download(Exporter.json(b, calibProvider()), "application/json", "${Exporter.baseName(b)}.json")
             "ecsv" -> download(Exporter.eventsCsv(b), "text/csv", "${Exporter.baseName(b)}_eventi.csv")
             else -> download(Exporter.samplesCsv(b), "text/csv", "${Exporter.baseName(b)}_campioni.csv")
+        }
+    }
+
+    private fun dossierDownload(ids: List<String>, raw: Boolean, audio: Boolean, filename: String): Response {
+        val file = runBlocking {
+            LlmExporter.export(ctx, ids, raw = raw, audio = audio, daoOverride = dao, allowLive = true)
+        }
+        return newFixedLengthResponse(Response.Status.OK, "application/zip", AutoDeletingFileInputStream(file), file.length()).apply {
+            addHeader("Content-Disposition", "attachment; filename=\"$filename\"")
+            addHeader("Cache-Control", "no-store")
+        }
+    }
+
+    private fun boolParam(raw: String?, default: Boolean): Boolean = when (raw?.lowercase()) {
+        null, "" -> default
+        "1", "true", "yes", "si", "on" -> true
+        "0", "false", "no", "off" -> false
+        else -> default
+    }
+
+    private class AutoDeletingFileInputStream(private val file: File) : FileInputStream(file) {
+        private var deleted = false
+        override fun close() {
+            try {
+                super.close()
+            } finally {
+                if (!deleted) {
+                    deleted = true
+                    runCatching { file.delete() }
+                }
+            }
         }
     }
 
@@ -505,5 +612,6 @@ class LanServer(
     private fun download(body: String, mime: String, name: String): Response =
         newFixedLengthResponse(Response.Status.OK, "$mime; charset=utf-8", body).apply {
             addHeader("Content-Disposition", "attachment; filename=\"$name\"")
+            addHeader("Cache-Control", "no-store")
         }
 }

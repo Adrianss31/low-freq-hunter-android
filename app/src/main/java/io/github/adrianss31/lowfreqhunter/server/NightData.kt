@@ -178,11 +178,16 @@ class NightData(private val ctx: Context, private val dao: LfhDao) {
                 }
             }
             put("channels",JsonArray(channels.values.toList()))
-            putJsonArray("sessions") { for(s in ss) add(buildJsonObject {
-                put("id",s.id);put("startedAt",s.startedAt);put("endedAt",s.endedAt?.let(::JsonPrimitive) ?: JsonNull);put("lastT",s.lastT)
-                put("cfg",runCatching { codec.parseToJsonElement(s.cfgJson) }.getOrDefault(JsonNull))
-                put("live",st.running && st.mode=="rec" && st.sessionId==s.id)
-            }) }
+            putJsonArray("sessions") { for(s in ss) {
+                val clips = runBlocking { dao.clips(s.id) }
+                add(buildJsonObject {
+                    put("id",s.id);put("label",s.label);put("startedAt",s.startedAt);put("endedAt",s.endedAt?.let(::JsonPrimitive) ?: JsonNull);put("lastT",s.lastT)
+                    put("eventsCount",s.eventsCount);put("markersCount",s.markersCount)
+                    put("cfg",runCatching { codec.parseToJsonElement(s.cfgJson) }.getOrDefault(JsonNull))
+                    put("live",st.running && st.mode=="rec" && st.sessionId==s.id)
+                    putJsonArray("clips") { for (c in clips) add(buildJsonObject { put("id", c.id); put("t", c.t); put("band", c.band) }) }
+                })
+            } }
             putJsonArray("gaps") { gaps(ss,w).forEach { (a,b)->add(buildJsonObject { put("startT",a);put("endT",b) }) } }
             putJsonArray("slices") {
                 for(s in ss) {
@@ -235,6 +240,9 @@ class NightData(private val ctx: Context, private val dao: LfhDao) {
             rows.sortedBy { it[6].toLong() }.forEach { append(it.joinToString(",",transform=::csv));append('\n') }
         }
     }
+    @Synchronized fun sessionIds(date: LocalDate, period: DashboardPeriod = DashboardPeriod.NIGHT): List<String> =
+        sessions(NightWindow.forDate(date, period = period)).map { it.id }
+
     @Synchronized fun levels(date: LocalDate,from: Long,to: Long,cols: Int,period: DashboardPeriod = DashboardPeriod.NIGHT): LevelPayload {
         val w=NightWindow.forDate(date,period=period)
         require(from>=w.from && to<=w.to && to>from && cols in 1..2000) { "Intervallo o risoluzione non validi" }

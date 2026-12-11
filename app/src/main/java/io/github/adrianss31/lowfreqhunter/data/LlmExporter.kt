@@ -27,9 +27,16 @@ object LlmExporter {
     private fun fingerprint(s: String) = MessageDigest.getInstance("SHA-256").digest(s.toByteArray())
         .joinToString("") { "%02x".format(it) }
 
-    suspend fun export(context: Context, ids: List<String>, raw: Boolean, audio: Boolean): File = withContext(Dispatchers.IO) {
+    suspend fun export(
+        context: Context,
+        ids: List<String>,
+        raw: Boolean,
+        audio: Boolean,
+        daoOverride: LfhDao? = null,
+        allowLive: Boolean = false,
+    ): File = withContext(Dispatchers.IO) {
         require(ids.isNotEmpty() && ids.distinct().size == ids.size && ids.size <= 31) { "Seleziona da 1 a 31 sessioni" }
-        val dao = LfhDb.get(context).dao()
+        val dao = daoOverride ?: LfhDb.get(context).dao()
         val dir = File(context.cacheDir, "share").apply { mkdirs() }
         val target = File(dir, "LowFreqHunter_LLM_${System.currentTimeMillis()}.zip")
         val summaries = mutableListOf<JsonObject>()
@@ -43,8 +50,13 @@ object LlmExporter {
                 }
                 entry("LEGGIMI.md", instructions.toByteArray())
                 for (id in ids) {
-                    val b = requireNotNull(LfhDb.get(context).withTransaction { SessionBundle.load(dao, id) }) { "Sessione non trovata" }
-                    require(b.session.endedAt != null) { "Termina la registrazione prima di esportarla" }
+                    val b = requireNotNull(
+                        if (daoOverride != null) SessionBundle.load(daoOverride, id)
+                        else LfhDb.get(context).withTransaction { SessionBundle.load(dao, id) },
+                    ) { "Sessione non trovata" }
+                    val inProgress = b.session.endedAt == null
+                    require(!inProgress || allowLive) { "Termina la registrazione prima di esportarla" }
+                    val effectiveEndMs = b.session.endedAt ?: maxOf(b.session.startedAt + 1000L, b.session.lastT * 1000L)
                     val group = fingerprint(b.session.cfgJson + b.session.contextJson + b.session.deviceJson + b.session.audioSource)
                     val device = parse(b.session.deviceJson) as? JsonObject
                     val zoneName = device?.get("timezone")?.jsonPrimitive?.contentOrNull
@@ -57,7 +69,7 @@ object LlmExporter {
                     val minutes = b.samples.indices.groupBy { b.samples[it].t / 60 }
                     val minuteCsv = StringBuilder(csv("minute_utc", "channel", "sample_seconds", "mean_db_energy", "max_db", "p10_db_background_proxy", "above_threshold_sample_seconds", "threshold_db", "channel_label"))
                     val startMinute = b.session.startedAt / 60000
-                    val endMinute = maxOf(startMinute, ((b.session.endedAt!! - 1) / 60000))
+                    val endMinute = maxOf(startMinute, ((effectiveEndMs - 1) / 60000))
                     for (minute in startMinute..endMinute) {
                         for (channel in channels) {
                             val stats = DossierStats.summarize(minutes[minute].orEmpty().mapNotNull { value(it, channel) }, threshold(channel))
@@ -124,7 +136,8 @@ object LlmExporter {
                     val fftWindowS = if (b.session.sampleRate > 0) (b.cfg.fftSize.toDouble() / b.session.sampleRate) else 0.0
                     summaries.add(buildJsonObject {
                         put("id", id); put("label", b.session.label); put("comparison_group", group)
-                        put("started_utc", iso(b.session.startedAt / 1000)); put("ended_utc", iso(b.session.endedAt!! / 1000))
+                        put("started_utc", iso(b.session.startedAt / 1000)); put("ended_utc", iso(effectiveEndMs / 1000))
+                        if (inProgress) put("in_progress_snapshot", true)
                         put("stored_sample_seconds", b.samples.map { it.t }.distinct().size)
                         put("coverage_note", "Conteggio dei secondi con campione, anche parziale; non prova di cattura continua dell'intero secondo.")
                         put("recovered", b.session.recovered); put("audio_source", b.session.audioSource)

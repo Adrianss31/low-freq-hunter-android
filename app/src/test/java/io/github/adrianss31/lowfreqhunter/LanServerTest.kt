@@ -137,4 +137,91 @@ class LanServerTest {
         } finally {java.util.TimeZone.setDefault(previous);db.close()}
     }
 
+    @Test fun webDownloadEndpointsServeDossierZipAnalysisSpectrogramAndWavClips() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(ctx, LfhDb::class.java).build()
+        val wavFile = java.io.File(ctx.cacheDir, "lan-test-clip.wav")
+        try {
+            val date = LocalDate.parse("2026-10-03")
+            val w = NightWindow.forDate(date)
+            val t0 = w.from + 60
+            // Real minimal WAV file (>44 bytes)
+            io.github.adrianss31.lowfreqhunter.audio.ClipWriter(wavFile, 48000, 5).apply {
+                open(); append(FloatArray(4800) { 0.05f }, 4800); close()
+            }
+            // Closed session + an in-progress live session (endedAt = null)
+            db.dao().upsertSession(SessionEntity("s1", "Notte_Test_1", t0 * 1000, (t0 + 120) * 1000, t0 + 120, Json.encodeToString(EngineCfg()), 48000, 1.46, "MIC"))
+            db.dao().upsertSession(SessionEntity("s2", "Notte_Live_2", (t0 + 200) * 1000, null, t0 + 260, Json.encodeToString(EngineCfg()), 48000, 1.46, "MIC"))
+            db.dao().insertSamples(listOf(
+                SampleEntity("s1", t0, "{\"A\":-85.0,\"B\":-82.0}", -78.0, 100.0, null, 95, "{\"A\":2.0,\"B\":14.0}"),
+                SampleEntity("s1", t0 + 1, "{\"A\":-86.0,\"B\":-83.0}", -79.0, 100.0, null, 95, "{\"A\":1.5,\"B\":13.5}"),
+                SampleEntity("s2", t0 + 200, "{\"A\":-88.0,\"B\":-99.0}", -84.0, 50.0, null, 94, "{\"A\":1.0,\"B\":0.5}"),
+            ))
+            db.dao().insertSlice(SliceEntity("s1", t0 + 30, ByteArray(64) { 42 }))
+            db.dao().insertClip(ClipEntity("clip1", "s1", "B", t0, wavFile.absolutePath, "audio/wav"))
+
+            val server = LanServer(ctx, db.dao(), "test-key", 0, { EngineCfg() })
+
+            // Token protection
+            assertEquals(401, server.serve(request("/api/night/dossier.zip", emptyMap())).status.requestStatus)
+            assertEquals(401, server.serve(request("/api/dossier.zip", mapOf("ids" to "s1"))).status.requestStatus)
+
+            // Period dossier ZIP includes both closed s1 and live snapshot s2 + WAV clip
+            val nightZipRes = server.serve(request("/api/night/dossier.zip", mapOf("k" to "test-key", "date" to date.toString(), "raw" to "1", "audio" to "1")))
+            assertEquals(200, nightZipRes.status.requestStatus)
+            assertEquals("application/zip", nightZipRes.mimeType)
+            val tmpZip = java.io.File(ctx.cacheDir, "verify-night.zip")
+            nightZipRes.data.use { inp -> tmpZip.outputStream().use { inp.copyTo(it) } }
+            java.util.zip.ZipFile(tmpZip).use { zf ->
+                assertNotNull(zf.getEntry("LEGGIMI.md"))
+                assertNotNull(zf.getEntry("riepilogo.json"))
+                assertNotNull(zf.getEntry("sessioni/s1/analisi.json"))
+                assertNotNull(zf.getEntry("sessioni/s1/campioni.csv"))
+                assertNotNull(zf.getEntry("sessioni/s1/clip/clip1.wav"))
+                assertNotNull(zf.getEntry("sessioni/s2/analisi.json"))
+                val summary = zf.getInputStream(zf.getEntry("riepilogo.json")).bufferedReader().readText()
+                assertTrue(summary.contains("\"in_progress_snapshot\":true"))
+            }
+            tmpZip.delete()
+
+            // Empty period returns 404
+            assertEquals(404, server.serve(request("/api/night/dossier.zip", mapOf("k" to "test-key", "date" to "2026-09-01"))).status.requestStatus)
+
+            // Multi-session /api/dossier.zip and validation
+            assertEquals(400, server.serve(request("/api/dossier.zip", mapOf("k" to "test-key", "ids" to ""))).status.requestStatus)
+            val multiRes = server.serve(request("/api/dossier.zip", mapOf("k" to "test-key", "ids" to "s1,s2", "raw" to "0", "audio" to "0")))
+            assertEquals(200, multiRes.status.requestStatus)
+            val tmpMulti = java.io.File(ctx.cacheDir, "verify-multi.zip")
+            multiRes.data.use { inp -> tmpMulti.outputStream().use { inp.copyTo(it) } }
+            java.util.zip.ZipFile(tmpMulti).use { zf ->
+                assertNull(zf.getEntry("sessioni/s1/campioni.csv"))
+                assertNull(zf.getEntry("sessioni/s1/clip/clip1.wav"))
+                assertNotNull(zf.getEntry("sessioni/s1/analisi.json"))
+            }
+            tmpMulti.delete()
+
+            // Single-session analisi.json, spettrogramma.csv, dossier.zip, and clip WAV
+            val analysisRes = server.serve(request("/api/session/s1/analisi.json"))
+            assertEquals(200, analysisRes.status.requestStatus)
+            val analysisObj = Json.parseToJsonElement(analysisRes.data.bufferedReader().readText()).jsonObject
+            assertTrue(analysisObj.containsKey("bands"))
+
+            val specRes = server.serve(request("/api/session/s1/spettrogramma.csv"))
+            assertEquals(200, specRes.status.requestStatus)
+            assertTrue(specRes.data.bufferedReader().readText().contains("bins_64_unsigned_20_200_hz"))
+
+            val wavRes = server.serve(request("/api/session/s1/clip/clip1.wav"))
+            assertEquals(200, wavRes.status.requestStatus)
+            assertEquals("audio/wav", wavRes.mimeType)
+            assertEquals("RIFF", wavRes.data.use { it.readBytes().take(4).toByteArray().toString(Charsets.US_ASCII) })
+
+            // Unknown clip returns 404
+            assertEquals(404, server.serve(request("/api/session/s1/clip/missing.wav")).status.requestStatus)
+        } finally {
+            wavFile.delete()
+            db.close()
+        }
+        Unit
+    }
+
 }

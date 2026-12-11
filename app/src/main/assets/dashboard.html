@@ -103,10 +103,13 @@
           </div>
         </div>
         <div class="export-buttons">
-          <button id="exportReport" class="raised orange" disabled>
+          <button id="exportDossier" class="raised orange" disabled>
+            DOSSIER LLM</button
+          ><button id="exportReport" class="raised" disabled>
             REPORT</button
           ><button id="exportPng" class="raised" disabled>PNG VISTA</button
-          ><button id="exportCsv" class="raised" disabled>CSV</button>
+          ><button id="exportCsv" class="raised" disabled>CSV</button
+          ><button id="openExports" class="raised">TUTTI I DATI</button>
         </div>
       </section>
       <section
@@ -333,6 +336,55 @@
           <button id="saveAdvanced" class="raised orange">
             SALVA SUL TELEFONO
           </button>
+        </div>
+        <div id="exportsContent" hidden>
+          <p class="drawer-intro">
+            Scarica direttamente sul PC il Dossier LLM v2 completo (analisi
+            automatica, campioni 1 Hz, eventi, spettrogramma, report e clip WAV)
+            oppure i singoli file delle sessioni.
+          </p>
+          <div class="export-section">
+            <h3>DOSSIER LLM (ZIP)</h3>
+            <div id="exportOptions"></div>
+            <button
+              id="downloadPeriodDossier"
+              type="button"
+              class="raised orange export-wide"
+              disabled
+            >
+              SCARICA DOSSIER PERIODO CORRENTE (.ZIP)
+            </button>
+          </div>
+          <div class="export-section">
+            <h3>SESSIONI DEL PERIODO SELEZIONATO</h3>
+            <div id="periodSessionExports"></div>
+          </div>
+          <div class="export-section">
+            <h3>DOSSIER MULTI-SESSIONE (ARCHIVIO)</h3>
+            <div class="export-presets">
+              <button id="selectRecent7" type="button" class="raised">
+                ULTIME 7
+              </button>
+              <button id="selectRecent14" type="button" class="raised">
+                ULTIME 14
+              </button>
+              <button id="selectAll31" type="button" class="raised">
+                TUTTE (MAX 31)
+              </button>
+              <button id="clearSelectedSessions" type="button" class="raised">
+                NESSUNA
+              </button>
+            </div>
+            <div id="archiveSessionList" class="archive-list"></div>
+            <button
+              id="downloadSelectedDossier"
+              type="button"
+              class="raised orange export-wide"
+              disabled
+            >
+              SCARICA DOSSIER SELEZIONATE (.ZIP)
+            </button>
+          </div>
         </div>
         <p id="settingsStatus" class="settings-status" role="status"></p>
       </div>

@@ -59,6 +59,10 @@
     },
     muteUntil: 0,
     log: [],
+    exportRaw: true,
+    exportAudio: true,
+    allSessions: [],
+    selectedExportIds: new Set(),
   };
   function readStorage() {
     try {
@@ -102,8 +106,9 @@
     onFrame: renderAnimatedStats,
   });
   async function api(p, options = {}, decode = (r) => r.json()) {
+    const { timeoutMs = 10000, ...fetchOptions } = options;
     const controller = new AbortController(),
-      external = options.signal;
+      external = fetchOptions.signal;
     let expired = false;
     const cancel = () => controller.abort();
     if (external?.aborted) cancel();
@@ -111,10 +116,10 @@
     const timeout = setTimeout(() => {
       expired = true;
       controller.abort();
-    }, 10000);
+    }, timeoutMs);
     try {
       const r = await fetch(url(p), {
-        ...options,
+        ...fetchOptions,
         signal: controller.signal,
         cache: "no-store",
       });
@@ -357,8 +362,9 @@
       statsMotion = { start: performance.now(), old, new: s };
     else statsMotion = null;
     renderAnimatedStats(performance.now());
-    for (const id of ["exportReport", "exportPng", "exportCsv"])
+    for (const id of ["exportDossier", "exportReport", "exportPng", "exportCsv", "downloadPeriodDossier"])
       $(id).disabled = !s.recorded;
+    if (A.drawer === "exports") renderExports();
     renderToolbar();
     renderLegend();
     renderDiary();
@@ -996,13 +1002,17 @@
         ? "BANDE"
         : name === "advanced"
           ? "IMPOSTAZIONI"
-          : "AVVISI";
+          : name === "exports"
+            ? "DOWNLOAD DATI"
+            : "AVVISI";
     $("alertsContent").hidden = name !== "alerts";
     $("bandsContent").hidden = name !== "bands";
     $("advancedContent").hidden = name !== "advanced";
+    $("exportsContent").hidden = name !== "exports";
     $("bandFooter").hidden = name !== "bands";
     $("drawerClose").focus();
     if (name === "bands" || name === "advanced") loadSettings(name);
+    else if (name === "exports") loadExports();
     else renderAlerts();
   }
   function closeDrawer() {
@@ -1014,6 +1024,7 @@
   }
   $("alertsButton").onclick = () => openDrawer("alerts");
   $("bandsButton").onclick = () => openDrawer("bands");
+  $("openExports").onclick = () => openDrawer("exports");
   $("drawerClose").onclick = closeDrawer;
   $("backdrop").onclick = closeDrawer;
   $("cancelBands").onclick = closeDrawer;
@@ -1245,6 +1256,7 @@
       ["Apertura evento · s", d.engine, "minOnS", 1, 1, 3600],
       ["Chiusura evento · s", d.engine, "minOffS", 1, 1, 3600],
       ["Isteresi · dB", d.engine, "hystDb", 0.5, 0, 60],
+      ["Prominenza tonale min · dB", d.engine, "minProminenceDb", 0.5, 0, 40],
       ["Soglia vibrazioni · dB rel 1 g", d.engine.vib, "thr", 0.5, -150, 20],
       ["Durata clip · s", d.engine, "clipSeconds", 1, 1, 120],
       ["Clip massime", d.engine, "clipsMax", 1, 0, 1000],
@@ -1256,6 +1268,7 @@
       );
     for (const [label, obj, key] of [
       ["Vibrazioni", d.engine.vib, "enabled"],
+      ["Vibrazioni sintonizzate sulle bande", d.engine.vib, "bandTuned"],
       ["Clip WAV", d.engine, "clipsEnabled"],
       ["Eventi pulsanti", d.engine, "pulseEnabled"],
       ["Stima SPL", d.calib, "enabled"],
@@ -1313,6 +1326,7 @@
         "minOnS",
         "minOffS",
         "hystDb",
+        "minProminenceDb",
         "fftSize",
         "vib",
         "pulseEnabled",
@@ -1411,30 +1425,248 @@
       toast(e.message, true);
     }
   };
-  $("sessionExports").onclick = () => {
-    if (!A.night) return;
-    const box = $("sessionDownloads");
-    box.replaceChildren();
-    for (const s of A.night.sessions) {
-      const row = document.createElement("p");
-      const label = document.createElement("span");
-      label.textContent = M.clock(s.startedAt / 1000, A.zone) + " · ";
-      row.append(label);
-      for (const [k, path] of [
-        ["JSON", `${s.id}.json`],
-        ["CAMPIONI CSV", `${s.id}/campioni.csv`],
-        ["REPORT PNG", `${s.id}/report.png`],
-      ]) {
-        const a = document.createElement("a");
-        a.textContent = k;
-        a.href = url("/api/session/" + path);
-        a.download = "";
-        row.append(a, document.createTextNode(" "));
-      }
-      box.append(row);
+  function dossierQuery() {
+    return `raw=${A.exportRaw ? 1 : 0}&audio=${A.exportAudio ? 1 : 0}`;
+  }
+  async function downloadPeriodDossier() {
+    const date = A.night?.date,
+      period = A.night?.period || A.period;
+    if (!date) return;
+    const btnTop = $("exportDossier"),
+      btnDrawer = $("downloadPeriodDossier");
+    btnTop.disabled = true;
+    btnDrawer.disabled = true;
+    toast("Preparazione Dossier LLM…");
+    try {
+      const blob = await api(
+        `/api/night/dossier.zip?date=${date}&period=${period}&${dossierQuery()}`,
+        { timeoutMs: 120000 },
+        (r) => r.blob(),
+      );
+      await saveBlob(
+        blob,
+        `LFH_${date}_${period === "day" ? "giorno_" : ""}dossier_LLM.zip`,
+      );
+      toast("Dossier LLM scaricato");
+    } catch (e) {
+      toast("Dossier non scaricato: " + e.message, true);
+    } finally {
+      const recorded = Boolean(A.night?.summary?.recorded);
+      btnTop.disabled = !recorded;
+      btnDrawer.disabled = !recorded;
     }
-    box.hidden = !box.hidden;
+  }
+  $("exportDossier").onclick = downloadPeriodDossier;
+  $("downloadPeriodDossier").onclick = downloadPeriodDossier;
+  async function loadExports() {
+    $("settingsStatus").textContent = "Caricamento elenco sessioni…";
+    renderExports();
+    try {
+      const list = await api("/api/sessions");
+      if (Array.isArray(list)) {
+        A.allSessions = list;
+        if (!A.selectedExportIds.size && list.length) {
+          for (const s of list.slice(0, 7)) A.selectedExportIds.add(s.id);
+        }
+      }
+      if (A.drawer === "exports") {
+        $("settingsStatus").textContent = "";
+        renderExports();
+      }
+    } catch (e) {
+      if (A.drawer === "exports") $("settingsStatus").textContent = e.message;
+    }
+  }
+  function makeDownloadChip(label, path, accent = false) {
+    const a = document.createElement("a");
+    a.className = "export-chip" + (accent ? " accent" : "");
+    a.textContent = label;
+    a.href = url(path);
+    a.download = "";
+    return a;
+  }
+  function renderExports() {
+    $("exportOptions").replaceChildren(
+      makeToggle("Includi campioni 1 Hz (campioni.csv)", A.exportRaw, (on) => {
+        A.exportRaw = on;
+        renderExports();
+      }),
+      makeToggle("Includi clip audio WAV", A.exportAudio, (on) => {
+        A.exportAudio = on;
+        renderExports();
+      }),
+    );
+    $("downloadPeriodDossier").disabled = !A.night?.summary?.recorded;
+
+    const periodBox = $("periodSessionExports");
+    const periodSessions = A.night?.sessions || [];
+    if (!periodSessions.length) {
+      const empty = document.createElement("p");
+      empty.className = "drawer-intro";
+      empty.textContent = "Nessuna sessione registrata in questo periodo.";
+      periodBox.replaceChildren(empty);
+    } else {
+      periodBox.replaceChildren(
+        ...periodSessions.map((s) => {
+          const card = document.createElement("div");
+          card.className = "session-card";
+          const head = document.createElement("div");
+          head.className = "session-card-head";
+          const title = document.createElement("b");
+          title.textContent =
+            (s.label || M.clock(s.startedAt / 1000, A.zone)) +
+            (s.live ? " · LIVE" : "");
+          const meta = document.createElement("span");
+          meta.textContent = `${M.clock(s.startedAt / 1000, A.zone)} · ${s.eventsCount ?? 0} ev`;
+          head.append(title, meta);
+          card.append(head);
+
+          const chips = document.createElement("div");
+          chips.className = "export-chips";
+          chips.append(
+            makeDownloadChip(
+              "DOSSIER LLM (.ZIP)",
+              `/api/session/${encodeURIComponent(s.id)}/dossier.zip?${dossierQuery()}`,
+              true,
+            ),
+            makeDownloadChip(
+              "ANALISI (.JSON)",
+              `/api/session/${encodeURIComponent(s.id)}/analisi.json`,
+            ),
+            makeDownloadChip(
+              "CAMPIONI 1HZ (.CSV)",
+              `/api/session/${encodeURIComponent(s.id)}/campioni.csv`,
+            ),
+            makeDownloadChip(
+              "EVENTI (.CSV)",
+              `/api/session/${encodeURIComponent(s.id)}/eventi.csv`,
+            ),
+            makeDownloadChip(
+              "SPETTROGRAMMA (.CSV)",
+              `/api/session/${encodeURIComponent(s.id)}/spettrogramma.csv`,
+            ),
+            makeDownloadChip(
+              "SESSIONE (.JSON)",
+              `/api/session/${encodeURIComponent(s.id)}.json`,
+            ),
+            makeDownloadChip(
+              "REPORT (.PNG)",
+              `/api/session/${encodeURIComponent(s.id)}/report.png`,
+            ),
+          );
+          for (const clip of s.clips || []) {
+            chips.append(
+              makeDownloadChip(
+                `CLIP ${clip.band} ${M.clock(clip.t, A.zone)} (.WAV)`,
+                `/api/session/${encodeURIComponent(s.id)}/clip/${encodeURIComponent(clip.id)}.wav`,
+              ),
+            );
+          }
+          card.append(chips);
+          return card;
+        }),
+      );
+    }
+
+    const archiveBox = $("archiveSessionList");
+    if (!A.allSessions.length) {
+      const empty = document.createElement("p");
+      empty.className = "drawer-intro";
+      empty.textContent = "Nessuna sessione in archivio.";
+      archiveBox.replaceChildren(empty);
+    } else {
+      archiveBox.replaceChildren(
+        ...A.allSessions.map((s) => {
+          const row = document.createElement("div");
+          row.className = "archive-item";
+          const label = document.createElement("label");
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.checked = A.selectedExportIds.has(s.id);
+          cb.onchange = () => {
+            if (cb.checked) {
+              if (A.selectedExportIds.size >= 31) {
+                cb.checked = false;
+                toast("Massimo 31 sessioni per dossier", true);
+                return;
+              }
+              A.selectedExportIds.add(s.id);
+            } else {
+              A.selectedExportIds.delete(s.id);
+            }
+            updateSelectedDossierButton();
+          };
+          const text = document.createElement("span");
+          const dt = fmtDate(s.startedAt / 1000, {
+            day: "2-digit",
+            month: "short",
+            hour: "2-digit",
+            minute: "2-digit",
+          });
+          text.textContent =
+            `${s.label || dt} · ${s.eventsCount ?? 0} ev` +
+            (s.clipsCount ? ` · ${s.clipsCount} clip` : "") +
+            (s.live ? " · LIVE" : "");
+          label.append(cb, text);
+          const links = document.createElement("span");
+          links.className = "archive-links";
+          links.append(
+            makeDownloadChip(
+              "ZIP",
+              `/api/session/${encodeURIComponent(s.id)}/dossier.zip?${dossierQuery()}`,
+              true,
+            ),
+            makeDownloadChip(
+              "CSV",
+              `/api/session/${encodeURIComponent(s.id)}/campioni.csv`,
+            ),
+          );
+          row.append(label, links);
+          return row;
+        }),
+      );
+    }
+    updateSelectedDossierButton();
+  }
+  function updateSelectedDossierButton() {
+    const n = A.selectedExportIds.size;
+    const btn = $("downloadSelectedDossier");
+    btn.disabled = n === 0;
+    btn.textContent =
+      n > 0
+        ? `SCARICA DOSSIER (${n} ${n === 1 ? "SESSIONE" : "SESSIONI"} · .ZIP)`
+        : "SCARICA DOSSIER SELEZIONATE (.ZIP)";
+  }
+  function selectRecentSessions(count) {
+    A.selectedExportIds.clear();
+    for (const s of A.allSessions.slice(0, count)) A.selectedExportIds.add(s.id);
+    renderExports();
+  }
+  $("selectRecent7").onclick = () => selectRecentSessions(7);
+  $("selectRecent14").onclick = () => selectRecentSessions(14);
+  $("selectAll31").onclick = () => selectRecentSessions(31);
+  $("clearSelectedSessions").onclick = () => selectRecentSessions(0);
+  $("downloadSelectedDossier").onclick = async () => {
+    const ids = [...A.selectedExportIds].slice(0, 31);
+    if (!ids.length) return;
+    const btn = $("downloadSelectedDossier");
+    btn.disabled = true;
+    toast(`Preparazione Dossier LLM (${ids.length} sessioni)…`);
+    try {
+      const blob = await api(
+        `/api/dossier.zip?ids=${encodeURIComponent(ids.join(","))}&${dossierQuery()}`,
+        { timeoutMs: 180000 },
+        (r) => r.blob(),
+      );
+      await saveBlob(blob, `LFH_dossier_LLM_${ids.length}sessioni.zip`);
+      toast("Dossier multi-sessione scaricato");
+    } catch (e) {
+      toast("Dossier non scaricato: " + e.message, true);
+    } finally {
+      updateSelectedDossierButton();
+    }
   };
+  $("sessionExports").onclick = () => openDrawer("exports");
   window.addEventListener("resize", () => {
     R.resize();
     renderToolbar();

@@ -453,3 +453,40 @@ test("period anchor rollover cannot override an archive selection made during li
   assert.equal(h.renderer.s.selected,archive);
   assert.equal(h.renderer.s.night.date,archive);
 });
+test("period dossier ZIP preserves filename after navigation and passes raw/audio flags", async () => {
+  const h = harness();
+  await h.flush();
+  const wait = deferred();
+  h.setHook((u) => {
+    if (u.pathname === "/api/night/dossier.zip") return wait.promise;
+  });
+  const job = h.nodes.get("exportDossier").onclick();
+  h.nodes.get("previousNight").onclick();
+  await h.flush();
+  wait.resolve({});
+  await job;
+  const req = h.requests.find((u) => u.pathname === "/api/night/dossier.zip");
+  assert.ok(req);
+  assert.equal(req.searchParams.get("date"), current);
+  assert.equal(req.searchParams.get("raw"), "1");
+  assert.equal(req.searchParams.get("audio"), "1");
+  assert.equal(h.downloads[0], `LFH_${current}_dossier_LLM.zip`);
+});
+test("exports drawer loads sessions and downloads multi-session dossier ZIP", async () => {
+  const h = harness();
+  await h.flush();
+  h.setHook((u) => {
+    if (u.pathname === "/api/sessions")
+      return [
+        { id: "s1", label: "Notte 1", startedAt: from * 1000, eventsCount: 2, clipsCount: 1, live: false },
+        { id: "s2", label: "Notte 2", startedAt: (from - 86400) * 1000, eventsCount: 0, clipsCount: 0, live: false },
+      ];
+  });
+  h.nodes.get("openExports").onclick();
+  await h.flush();
+  await h.nodes.get("downloadSelectedDossier").onclick();
+  const req = h.requests.find((u) => u.pathname === "/api/dossier.zip");
+  assert.ok(req);
+  assert.equal(req.searchParams.get("ids"), "s1,s2");
+  assert.equal(h.downloads[0], "LFH_dossier_LLM_2sessioni.zip");
+});
