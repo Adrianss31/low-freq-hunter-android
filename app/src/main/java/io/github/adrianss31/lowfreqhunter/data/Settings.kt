@@ -160,6 +160,7 @@ fun AppSettings.validate() {
     require(e.bands.size in 1..8 && e.bands.map { it.id }.distinct().size == e.bands.size) { "Bande duplicate o numero non valido" }
     require(e.bands.all { it.id.matches(Regex("[A-UW-Z]")) && it.center.isFinite() && it.width.isFinite() && it.thr.isFinite() && it.center in 1.0..2000.0 && it.width > 0 && it.width <= 1000 && it.hi <= 24000 && it.thr in -150.0..20.0 }) { "Parametri banda non validi" }
     require(e.minOnS in 1..3600 && e.minOffS in 1..3600 && e.hystDb.isFinite() && e.hystDb in 0.0..60.0) { "Durate o isteresi non valide" }
+    require(e.minProminenceDb.isFinite() && e.minProminenceDb in 0.0..40.0) { "Prominenza minima non valida" }
     require(e.smoothNight in 0.0..0.99 && e.smoothLive in 0.0..0.99) { "Smoothing non valido" }
     require(e.clipSeconds in 1..120 && e.clipsMax in 0..1000) { "Limiti clip non validi" }
     require(e.vib.thr.isFinite() && e.vib.thr in -150.0..20.0) { "Soglia vibrazioni non valida" }

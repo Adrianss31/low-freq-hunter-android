@@ -7,13 +7,17 @@ import android.graphics.Paint
 import android.graphics.Path
 import io.github.adrianss31.lowfreqhunter.data.SessionBundle
 import io.github.adrianss31.lowfreqhunter.engine.Channels
+import io.github.adrianss31.lowfreqhunter.engine.EventData
 import io.github.adrianss31.lowfreqhunter.engine.Palette
+import kotlin.math.ceil
+import kotlin.math.floor
 
 /**
  * Timeline del foglio sessione come bitmap (disegnata una volta fuori dal
- * main thread): curve dei livelli per banda su −80…−50 dBFS (massimo per
- * pixel, così i picchi brevi restano visibili), soglie tratteggiate,
- * interruzioni in arancio, corsie degli eventi sotto, note in bianco.
+ * main thread): curve dei livelli per banda con auto-range verticale
+ * (massimo per pixel, così i picchi brevi restano visibili), soglie
+ * tratteggiate, interruzioni in arancio, corsie degli eventi sotto, note in
+ * bianco.
  */
 object SessionRender {
 
@@ -27,6 +31,37 @@ object SessionRender {
     /** Altezza (px) della zona corsie sotto il grafico. */
     fun lanesH(b: SessionBundle, d: Float) = b.channels.size * 8 * d + 4 * d
 
+    /**
+     * Calcola automaticamente un range verticale leggibile (dBFS) per i campioni
+     * nella finestra `tLo..tHi`, così anche segnali deboli (−105…−80 dBFS) non
+     * restano schiacciati in fondo al grafico.
+     */
+    fun autoRange(b: SessionBundle, tLo: Long, tHi: Long): Pair<Double, Double> {
+        val bands = b.cfg.enabledBands().map { it.id }
+        if (b.samples.isEmpty() || bands.isEmpty()) return Pair(-100.0, -50.0)
+        val vals = ArrayList<Double>()
+        var i = b.samples.binarySearchBy(tLo) { it.t }.let { if (it < 0) -it - 1 else it }
+        i = i.coerceIn(0, b.samples.size)
+        val stride = maxOf(1, b.samples.size / 1200)
+        while (i < b.samples.size && b.samples[i].t <= tHi) {
+            val lv = b.levels[i]
+            for (id in bands) lv[id]?.takeIf { it.isFinite() }?.let { vals.add(it) }
+            i += stride
+        }
+        if (vals.isEmpty()) return Pair(-100.0, -50.0)
+        vals.sort()
+        val p02 = vals[((vals.size - 1) * 0.02).toInt()]
+        val p99 = vals[((vals.size - 1) * 0.99).toInt()]
+        var lo = (floor((p02 - 4.0) / 5.0) * 5.0).coerceIn(-115.0, -35.0)
+        var hi = (ceil((p99 + 4.0) / 5.0) * 5.0).coerceIn(-90.0, -5.0)
+        if (hi - lo < 25.0) {
+            val mid = (hi + lo) / 2.0
+            lo = (floor((mid - 12.5) / 5.0) * 5.0).coerceIn(-115.0, -35.0)
+            hi = (lo + 25.0).coerceAtMost(-5.0)
+        }
+        return Pair(lo, hi)
+    }
+
     fun timeline(
         b: SessionBundle,
         wPx: Int,
@@ -36,6 +71,8 @@ object SessionRender {
         tHi: Long,
         dbLo: Double = -80.0,
         dbHi: Double = -50.0,
+        overrideBandEvents: Pair<String, List<EventData>>? = null,
+        overrideThr: Pair<String, Double>? = null,
     ): Bitmap {
         val bmp = Bitmap.createBitmap(wPx.coerceAtLeast(1), hPx.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
@@ -48,15 +85,31 @@ object SessionRender {
         fun y(v: Double) = (ph - (v.coerceIn(dbLo, dbHi) - dbLo) / (dbHi - dbLo) * ph).toFloat()
         val p = Paint(Paint.ANTI_ALIAS_FLAG)
 
-        // griglia e soglie
-        p.color = alpha(PAPER, 0.05f)
-        for (v in listOf(-70.0, -60.0)) c.drawRect(0f, y(v), w, y(v) + 1f, p)
+        // griglia dinamica ogni 10 dB + etichette discrete sul lato sinistro
+        val txtP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = alpha(PAPER, 0.35f)
+            textSize = 8.5f * d
+            typeface = Typefaces.mono
+        }
+        var gv = ceil(dbLo / 10.0) * 10.0
+        while (gv < dbHi) {
+            if (gv > dbLo + 2.0 && gv < dbHi - 2.0) {
+                val gy = y(gv)
+                p.color = alpha(PAPER, 0.06f)
+                c.drawRect(0f, gy, w, gy + 1f, p)
+                c.drawText("${gv.toInt()}", 3f * d, gy - 2f * d, txtP)
+            }
+            gv += 10.0
+        }
+
+        // soglie tratteggiate
         p.style = Paint.Style.STROKE
         p.strokeWidth = 1f * d
         p.pathEffect = DashPathEffect(floatArrayOf(2 * d, 3 * d), 0f)
-        for (thr in b.cfg.enabledBands().map { it.thr }.distinct()) {
+        for (band in b.cfg.enabledBands()) {
+            val thr = if (overrideThr?.first == band.id) overrideThr.second else band.thr
             if (thr < dbLo || thr > dbHi) continue
-            p.color = alpha(PAPER, 0.3f)
+            p.color = if (overrideThr?.first == band.id) alpha(ORANGE, 0.85f) else alpha(PAPER, 0.3f)
             c.drawLine(0f, y(thr), w, y(thr), p)
         }
         p.pathEffect = null
@@ -109,15 +162,23 @@ object SessionRender {
         }
         p.style = Paint.Style.FILL
 
-        // corsie degli eventi
+        // corsie degli eventi (con supporto alla soglia di revisione)
         b.channels.forEachIndexed { li, ch ->
             val yy = ph + 6 * d + li * 8 * d
             p.color = LANE
             c.drawRect(0f, yy, w, yy + 5 * d, p)
-            p.color = Palette.bandColorInt(ch)
-            for (e in b.events) {
-                if (e.band != ch || e.endT < tLo || e.startT > tHi) continue
-                c.drawRect(x(e.startT), yy, maxOf(x(e.startT) + 2f, x(e.endT)), yy + 5 * d, p)
+            if (overrideBandEvents?.first == ch) {
+                p.color = ORANGE
+                for (e in overrideBandEvents.second) {
+                    if (e.endT < tLo || e.startT > tHi) continue
+                    c.drawRect(x(e.startT), yy, maxOf(x(e.startT) + 2f, x(e.endT)), yy + 5 * d, p)
+                }
+            } else {
+                p.color = Palette.bandColorInt(ch)
+                for (e in b.events) {
+                    if (e.band != ch || e.endT < tLo || e.startT > tHi) continue
+                    c.drawRect(x(e.startT), yy, maxOf(x(e.startT) + 2f, x(e.endT)), yy + 5 * d, p)
+                }
             }
         }
 

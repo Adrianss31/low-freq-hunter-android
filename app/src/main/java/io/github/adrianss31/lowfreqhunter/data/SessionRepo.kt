@@ -113,6 +113,7 @@ class SessionRecorder(
             domHz = s.domHz,
             vibDb = s.vibDb,
             battPct = s.battPct,
+            promJson = if (s.prom.isEmpty()) "{}" else json.encodeToString(s.prom),
         )
         session = session.copy(lastT = s.t)
         synchronized(sampleBuf) { sampleBuf.add(entity) }
@@ -138,6 +139,7 @@ class SessionRecorder(
             peakDb = e.peakDb,
             avgDb = e.avgDb,
             kind = e.kind,
+            metaJson = e.metaJson,
         )
         val snapshot = session.copy(eventsCount = _eventsCount.value)
         session = snapshot

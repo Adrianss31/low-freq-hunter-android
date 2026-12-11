@@ -225,7 +225,11 @@ fun SetupScreen() {
         }
 
         // ── 02 eventi ──────────────────────────────────────────────────────
-        Module("ev", 2, "EVENTI", "APRE ${e.minOnS}S · CHIUDE ${e.minOffS}S · ISTERESI ${"%.1f".format(e.hystDb)} DB") {
+        Module(
+            "ev", 2, "EVENTI",
+            "APRE ${e.minOnS}S · CHIUDE ${e.minOffS}S · ISTERESI ${"%.1f".format(e.hystDb)} DB" +
+                if (e.minProminenceDb > 0.0) " · SNR ≥${e.minProminenceDb.toInt()} DB" else "",
+        ) {
             SliderRow("APERTURA · SOPRA SOGLIA PER", e.minOnS.toDouble(), 1.0, maxOf(120.0, e.minOnS.toDouble()), 1.0, { "${it.toInt()} s" }) { v ->
                 setE { it.copy(minOnS = v.toInt()) }
             }
@@ -235,6 +239,11 @@ fun SetupScreen() {
             SliderRow("ISTERESI", e.hystDb, 0.0, maxOf(12.0, e.hystDb), 0.5, { "%.1f dB".format(it) }) { v ->
                 setE { it.copy(hystDb = v) }
             }
+            SliderRow(
+                "PROMINENZA TONALE MINIMA", e.minProminenceDb, 0.0, 20.0, 1.0,
+                { if (it <= 0.0) "OFF" else "+${it.toInt()} dB" },
+                sub = "Picco banda sopra le spalle laterali: ignora traffico/porte (consigliato 5–7 dB)",
+            ) { v -> setE { it.copy(minProminenceDb = v) } }
             SettingRow("Eventi pulsanti", "Raffiche brevi e irregolari rilevate a parte (≥3 in 90 s)") {
                 LfhSwitch(e.pulseEnabled) { setE { it.copy(pulseEnabled = !it.pulseEnabled) } }
             }
@@ -260,6 +269,9 @@ fun SetupScreen() {
                 LfhSwitch(e.vib.enabled) { setE { it.copy(vib = it.vib.copy(enabled = !it.vib.enabled)) } }
             }
             if (e.vib.enabled) {
+                SettingRow("Vibrazioni sintonizzate sulle bande", "Filtro Goertzel sulle frequenze audio (−15 dB rumore MEMS)") {
+                    LfhSwitch(e.vib.bandTuned) { setE { it.copy(vib = it.vib.copy(bandTuned = !it.vib.bandTuned)) } }
+                }
                 SliderRow("SOGLIA VIBRAZIONI", e.vib.thr, -120.0, -20.0, 1.0, { "${it.toInt()} dB" }) { v ->
                     setE { it.copy(vib = it.vib.copy(thr = v)) }
                 }

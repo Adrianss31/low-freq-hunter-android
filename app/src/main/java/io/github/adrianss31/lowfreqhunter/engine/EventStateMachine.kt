@@ -51,11 +51,15 @@ class EventStateMachine(val band: String) {
         minOffS: Int,
         t: Long,
         onStart: (band: String, startT: Long) -> Unit = { _, _ -> },
+        prominenceDb: Double = Double.POSITIVE_INFINITY,
+        minPromDb: Double = 0.0,
     ): EventData? {
         val thrOff = thrOn - hystDb
+        val promOn = minPromDb <= 0.0 || prominenceDb >= minPromDb
+        val promKeep = minPromDb <= 0.0 || prominenceDb >= maxOf(0.0, minPromDb - minOf(1.5, hystDb))
         when (state) {
             State.IDLE -> {
-                if (level >= thrOn) {
+                if (level >= thrOn && promOn) {
                     state = State.RISING
                     riseT = t
                     peak = Double.NEGATIVE_INFINITY
@@ -66,7 +70,7 @@ class EventStateMachine(val band: String) {
                 }
             }
             State.RISING -> {
-                if (level < thrOff) {
+                if (level < thrOff || !promKeep) {
                     state = State.IDLE
                 } else {
                     accumulate(level)
@@ -78,14 +82,14 @@ class EventStateMachine(val band: String) {
                 }
             }
             State.ACTIVE -> {
-                if (level < thrOff) {
+                if (level < thrOff || !promKeep) {
                     state = State.FALLING
                     fallT = t
                     falling.add(level)
                 } else accumulate(level)
             }
             State.FALLING -> {
-                if (level >= thrOff) {
+                if (level >= thrOff && promKeep) {
                     falling.forEach(::accumulate)
                     falling.clear()
                     accumulate(level)

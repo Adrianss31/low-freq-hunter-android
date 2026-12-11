@@ -226,9 +226,22 @@ private fun SurveyPanel(surveyId: String, settings: AppSettings) {
         }
     }
     var vibNow by remember { mutableStateOf<Double?>(null) }
-    DisposableEffect(settings.engine.vib.enabled) {
+    var vibBandsNow by remember { mutableStateOf<Map<String, Double>>(emptyMap()) }
+    var vibRateNow by remember { mutableStateOf(0) }
+    DisposableEffect(settings.engine.vib.enabled, settings.engine.vib.bandTuned, settings.engine.bands) {
+        val targets = settings.engine.enabledBands().associate { it.id to it.center }
         val v = if (settings.engine.vib.enabled) {
-            VibrationEngine(ctx).takeIf { it.available }?.also { eng -> eng.start { db -> vibNow = db } }
+            VibrationEngine(ctx).takeIf { it.available }?.also { eng ->
+                eng.start(
+                    onLevel = { db -> vibNow = db },
+                    targets = targets,
+                    tuned = settings.engine.vib.bandTuned,
+                    onReading = { r ->
+                        vibBandsNow = r.bandDb
+                        vibRateNow = r.sampleRateHz
+                    },
+                )
+            }
         } else null
         onDispose { v?.stop() }
     }
@@ -356,8 +369,93 @@ private fun SurveyPanel(surveyId: String, settings: AppSettings) {
 
     val s = survey ?: return
     val chLabel = ch?.let { settings.engine.channelLabel(it).uppercase() } ?: "—"
+    var finderMode by remember(surveyId) { mutableStateOf(false) }
+    var finderPeak by remember(surveyId, ch) { mutableStateOf<Double?>(null) }
+    val liveVal: Double? = remember(frame, ch, vibNow, vibBandsNow, settings.engine.bands) {
+        val c = ch ?: return@remember null
+        if (c == Channels.VIB) vibNow
+        else {
+            val b = settings.engine.band(c) ?: return@remember null
+            frame?.let { fr -> Bands.bandDb(fr.spec, fr.binHz, b.lo, b.hi) }
+        }
+    }
+    val liveProm: Double? = remember(frame, ch, settings.engine.bands) {
+        val c = ch?.takeIf { it != Channels.VIB } ?: return@remember null
+        val b = settings.engine.band(c) ?: return@remember null
+        frame?.let { fr -> Bands.bandProminenceDb(fr.spec, fr.binHz, b.lo, b.hi) }
+    }
+    LaunchedEffect(finderMode, liveVal) {
+        if (!finderMode) return@LaunchedEffect
+        val v = liveVal ?: return@LaunchedEffect
+        val prev = finderPeak
+        if (prev == null || v > prev + 0.3) {
+            if (prev != null) Haptics.tick(view)
+            finderPeak = v
+        }
+    }
 
-    DarkPanel {
+    Segmented(
+        listOf(false to "HEATMAP PIANTA", true to "CERCATORE LIVE"),
+        finderMode,
+        { finderMode = it; finderPeak = null },
+        Modifier.fillMaxWidth(),
+        radius = 10.dp,
+    )
+
+    if (finderMode) {
+        DarkPanel(gap = 10.dp) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Mono("$chLabel · CERCATORE PARETI", Modifier.weight(1f), color = Lfh.Orange, weight = FontWeight.SemiBold, maxLines = 1)
+                if (ch == Channels.VIB && vibRateNow > 0) {
+                    Mono("$vibRateNow HZ", size = 9.sp, color = Lfh.PaperDim)
+                } else if (liveProm != null) {
+                    Mono("SNR +${"%.0f".format(liveProm)} DB", size = 9.sp, color = Lfh.PaperDim)
+                }
+            }
+            Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Dot(fmtDb(liveVal), size = 54.sp, color = Lfh.Paper, lineHeight = 0.9.em)
+                Column(Modifier.weight(1f).padding(bottom = 2.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Mono(if (ch == Channels.VIB) "DB REL 1 G" else "DBFS LIVE", color = Lfh.PaperDim)
+                    Mono(
+                        "PICCO ${fmtDb(finderPeak)}",
+                        color = Lfh.Orange, weight = FontWeight.SemiBold,
+                    )
+                    if (ch != Channels.VIB && settings.engine.vib.enabled && ch != null) {
+                        vibBandsNow[ch]?.let { vb ->
+                            Mono("VIB ${"%.1f".format(vb)} DB(G)", size = 9.sp, color = Lfh.VibColor)
+                        }
+                    }
+                }
+            }
+            // Barra live con indicatore Peak-Hold (−110…−40 dB)
+            val loDb = -110.0
+            val spanDb = 70.0
+            val frac = liveVal?.let { ((it - loDb) / spanDb).toFloat().coerceIn(0f, 1f) } ?: 0f
+            val peakFrac = finderPeak?.let { ((it - loDb) / spanDb).toFloat().coerceIn(0f, 1f) } ?: 0f
+            Canvas(Modifier.fillMaxWidth().height(20.dp).clip(RoundedCornerShape(5.dp))) {
+                drawRect(Lfh.Panel2)
+                val barCol = ch?.let { Lfh.channelColor(it) } ?: Lfh.Orange
+                drawRect(barCol, size = Size(size.width * frac, size.height))
+                if (finderPeak != null) {
+                    val px = (size.width * peakFrac).coerceIn(2f, size.width - 3.dp.toPx())
+                    drawRect(Lfh.Orange, Offset(px, 0f), Size(3.dp.toPx(), size.height))
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Mono("−110", size = 8.sp, color = Lfh.PaperFaint, spacing = 0.sp)
+                Mono("−85", size = 8.sp, color = Lfh.PaperFaint, spacing = 0.sp)
+                Mono("−60", size = 8.sp, color = Lfh.PaperFaint, spacing = 0.sp)
+                Mono("−40", size = 8.sp, color = Lfh.PaperFaint, spacing = 0.sp)
+            }
+            TextKey("AZZERA PICCO", Modifier.fillMaxWidth().height(42.dp), bg = Lfh.Key) {
+                finderPeak = liveVal
+            }
+            Mono(
+                "PASSA IL TELEFONO LUNGO PARETI, PAVIMENTO E SOFFITTO · VIBRA A OGNI NUOVO PICCO",
+                size = 9.sp, color = Lfh.PaperDim, spacing = 0.06.em, lineHeight = 13.sp,
+            )
+        }
+    } else DarkPanel {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Mono("$chLabel · HEATMAP", Modifier.weight(1f), color = Lfh.PaperDim, maxLines = 1)
             Mono("${"%.1f".format(mapScale)}×", color = Lfh.Orange, weight = FontWeight.SemiBold)

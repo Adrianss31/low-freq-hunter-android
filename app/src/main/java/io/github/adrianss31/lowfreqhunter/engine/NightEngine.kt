@@ -1,7 +1,6 @@
 package io.github.adrianss31.lowfreqhunter.engine
 
 import io.github.adrianss31.lowfreqhunter.dsp.Bands
-import io.github.adrianss31.lowfreqhunter.dsp.MovingMedian
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
@@ -57,13 +56,10 @@ class NightEngine(
     // accumulatore del secondo corrente
     private var curSec = -1L
     private val secPower = HashMap<String, Double>()
+    private val secPromSum = HashMap<String, Double>()
     private var secRefPower = 0.0
     private var secN = 0
-    private var lastDomHz = 0.0
-
-    // dominante registrata nei campioni: mediana degli ultimi 5 secondi,
-    // il valore istantaneo saltava tra bin (e tra fondamentale e armonica)
-    private val domMedian = MovingMedian(5)
+    private val secDomHz = ArrayList<Double>(8)
 
     // accumulatore slice waterfall
     private val sliceAcc = DoubleArray(WF_NBINS)
@@ -81,12 +77,13 @@ class NightEngine(
         lastTickMs = 0L
         curSec = -1L
         secPower.clear()
+        secPromSum.clear()
         secRefPower = 0.0
         secN = 0
+        secDomHz.clear()
         sliceAcc.fill(0.0)
         sliceCount = 0
         lastSliceT = nowMs / 1000
-        domMedian.reset()
         started = true
     }
 
@@ -105,18 +102,22 @@ class NightEngine(
             handleGap(lastTickMs / 1000, nowS)
             curSec = -1L
             secPower.clear()
+            secPromSum.clear()
             secRefPower = 0.0
             secN = 0
+            secDomHz.clear()
         }
         lastTickMs = nowMs
 
-        // Livelli istantanei
+        // Livelli istantanei + prominenza tonale per banda
         val lv = HashMap<String, Double>()
+        val prom = HashMap<String, Double>()
         for (b in cfg.enabledBands()) {
             lv[b.id] = Bands.bandDb(spec, binHz, b.lo, b.hi)
+            prom[b.id] = Bands.bandProminenceDb(spec, binHz, b.lo, b.hi)
         }
         val ref = Bands.bandDb(spec, binHz, REF_LO, REF_HI)
-        lastDomHz = Bands.dominantHz(spec, binHz, WF_FMIN, WF_FMAX).first
+        val domNow = Bands.dominantHz(spec, binHz, WF_FMIN, WF_FMAX).first
 
         accumulateSlice(spec, binHz)
 
@@ -124,15 +125,18 @@ class NightEngine(
             val tS = nowMs / 1000.0
             for (b in cfg.enabledBands()) {
                 val level = lv[b.id] ?: continue
+                val pr = prom[b.id] ?: 0.0
                 val pd = pulses.getOrPut(b.id) { PulseDetector(b.id, cfg.minOnS.toDouble()) }
-                pd.step(level, b.thr, cfg.hystDb, tS)?.let { sink.onEvent(it) }
+                pd.step(level, b.thr, cfg.hystDb, tS, pr, cfg.minProminenceDb)?.let { sink.onEvent(it) }
             }
         }
 
         if (curSec == -1L) curSec = nowS
         if (nowS == curSec) {
             for ((k, v) in lv) secPower[k] = (secPower[k] ?: 0.0) + 10.0.pow(v / 10.0)
+            for ((k, p) in prom) secPromSum[k] = (secPromSum[k] ?: 0.0) + p
             secRefPower += 10.0.pow(ref / 10.0)
+            secDomHz.add(domNow)
             secN++
             return
         }
@@ -143,8 +147,12 @@ class NightEngine(
         }
         curSec = nowS
         secPower.clear()
+        secPromSum.clear()
+        secDomHz.clear()
         for ((k, v) in lv) secPower[k] = 10.0.pow(v / 10.0)
+        for ((k, p) in prom) secPromSum[k] = p
         secRefPower = 10.0.pow(ref / 10.0)
+        secDomHz.add(domNow)
         secN = 1
     }
 
@@ -153,14 +161,22 @@ class NightEngine(
         for ((k, p) in secPower) {
             avg[k] = (10.0 * log10(p / secN + 1e-12) * 100).roundToInt() / 100.0
         }
+        val avgProm = HashMap<String, Double>()
+        for ((k, p) in secPromSum) {
+            avgProm[k] = ((p / secN) * 10).roundToInt() / 10.0
+        }
         val avgRef = 10.0 * log10(secRefPower / secN + 1e-12)
 
         // Macchine a stati bande audio
         for ((k, level) in avg) {
             val band = cfg.band(k) ?: continue
             val sm = sms.getOrPut(k) { EventStateMachine(k) } // banda attivata a sessione in corso
-            sm.step(level, band.thr, cfg.hystDb, cfg.minOnS, cfg.minOffS, t, sink::onEventStart)
-                ?.let { sink.onEvent(it) }
+            sm.step(
+                level, band.thr, cfg.hystDb, cfg.minOnS, cfg.minOffS, t,
+                sink::onEventStart,
+                prominenceDb = avgProm[k] ?: 0.0,
+                minPromDb = cfg.minProminenceDb,
+            )?.let { sink.onEvent(it) }
         }
 
         // Canale V (accelerometro): livello fornito dall'esterno
@@ -171,15 +187,21 @@ class NightEngine(
                 ?.let { sink.onEvent(it) }
         }
 
-        val domMed = domMedian.push(lastDomHz)
+        // Mediana dei frame (~4) del secondo appena concluso: niente lag da 5 s sugli impulsi brevi
+        val domSec = if (secDomHz.isEmpty()) 0.0 else {
+            secDomHz.sort()
+            val m = secDomHz.size / 2
+            if (secDomHz.size % 2 == 1) secDomHz[m] else 0.5 * (secDomHz[m - 1] + secDomHz[m])
+        }
         sink.onSample(
             SampleData(
                 t = t,
                 lv = avg,
                 ref = (avgRef * 100).roundToInt() / 100.0,
-                domHz = (domMed * 10).roundToInt() / 10.0,
+                domHz = (domSec * 10).roundToInt() / 10.0,
                 vibDb = vib?.let { (it * 100).roundToInt() / 100.0 },
                 battPct = batteryPct,
+                prom = avgProm,
             )
         )
 
@@ -231,7 +253,7 @@ class NightEngine(
         }
         emitSlice(fromS)
         lastSliceT = toS
-        domMedian.reset()
+        secDomHz.clear()
         sink.onEvent(EventData(Channels.GAP, fromS, toS, toS - fromS, null, null))
     }
 

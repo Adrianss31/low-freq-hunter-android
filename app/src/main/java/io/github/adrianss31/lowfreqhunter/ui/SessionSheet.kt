@@ -79,7 +79,11 @@ import io.github.adrianss31.lowfreqhunter.data.SettingsRepo
 import io.github.adrianss31.lowfreqhunter.data.deleteSessionData
 import io.github.adrianss31.lowfreqhunter.engine.Channels
 import io.github.adrianss31.lowfreqhunter.engine.EventKind
+import io.github.adrianss31.lowfreqhunter.engine.NightEngine
+import io.github.adrianss31.lowfreqhunter.engine.PulseMeta
+import io.github.adrianss31.lowfreqhunter.engine.SessionAnalyzer
 import io.github.adrianss31.lowfreqhunter.service.MonitorBus
+import io.github.adrianss31.lowfreqhunter.ui.Render.monoText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -178,13 +182,45 @@ private fun SessionBody(b: SessionBundle, settings: AppSettings, live: Boolean) 
     val density = LocalDensity.current.density
     val t0 = b.samples.firstOrNull()?.t ?: (b.session.startedAt / 1000)
     val t1 = maxOf(t0 + 60, b.samples.lastOrNull()?.t ?: b.session.lastT)
+    val totalSpan = maxOf(60L, t1 - t0)
     var scrub by remember(b.session.id) { mutableStateOf<Long?>(null) }
-    var zoom by remember(b.session.id) { mutableStateOf(false) }
-    val win = if (!zoom) Pair(t0, t1) else {
-        val c = scrub ?: ((t0 + t1) / 2)
-        val lo = (c - 3600).coerceIn(t0, maxOf(t0, t1 - 7200))
-        Pair(lo, minOf(t1, lo + 7200))
+    // Livelli di zoom dinamici in base alla durata della sessione: TUTTO → 1H → 15M → 3M
+    val zoomSteps = remember(b.session.id, totalSpan) {
+        buildList<Long?> {
+            add(null)
+            for (w in listOf(3600L, 900L, 180L)) if (totalSpan > w * 1.25) add(w)
+        }
     }
+    var zoomIdx by remember(b.session.id) { mutableIntStateOf(0) }
+    val zoomSpan = zoomSteps.getOrNull(zoomIdx)
+    val win = if (zoomSpan == null) Pair(t0, t1) else {
+        val c = scrub ?: ((t0 + t1) / 2)
+        val lo = (c - zoomSpan / 2).coerceIn(t0, maxOf(t0, t1 - zoomSpan))
+        Pair(lo, minOf(t1, lo + zoomSpan))
+    }
+    fun jumpTo(t: Long, targetSpan: Long? = null) {
+        scrub = t.coerceIn(t0, t1)
+        if (targetSpan != null) {
+            val idx = zoomSteps.indexOfFirst { it != null && it <= targetSpan }
+            if (idx >= 0) zoomIdx = idx
+        }
+    }
+
+    // Analisi automatica pre-calcolata in background
+    var analysis by remember(b.session.id) { mutableStateOf<SessionAnalyzer.SessionAnalysis?>(null) }
+    LaunchedEffect(b.session.id) {
+        analysis = withContext(Dispatchers.Default) { b.analysis }
+    }
+
+    // Revisione soglia non distruttiva su una banda selezionata
+    var reviewBand by remember(b.session.id) { mutableStateOf<String?>(null) }
+    var reviewThr by remember(b.session.id) { mutableStateOf(-85.0) }
+    val reviewSamples = remember(b.session.id) { b.analyzerSamples() }
+    val reviewEvents = remember(b.session.id, reviewBand, reviewThr) {
+        val bid = reviewBand ?: return@remember null
+        bid to SessionAnalyzer.reevaluateBand(reviewSamples, b.cfg, bid, reviewThr)
+    }
+    val range = remember(b.session.id, win) { SessionRender.autoRange(b, win.first, win.second) }
 
     Column(
         Modifier
@@ -195,25 +231,47 @@ private fun SessionBody(b: SessionBundle, settings: AppSettings, live: Boolean) 
     ) {
         // ── timeline + spettrogramma ───────────────────────────────────────
         DarkPanel(radius = 14.dp) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Mono("TIMELINE · −80…−50 DBFS", Modifier.weight(1f), color = Lfh.PaperDim)
-                Box(
-                    Modifier
-                        .height(28.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Lfh.Panel3)
-                        .press(Hap.TICK) { zoom = !zoom }
-                        .padding(horizontal = 9.dp),
-                    contentAlignment = Alignment.Center,
-                ) { Mono(if (zoom) "↺ TUTTO" else "ZOOM 2H", size = 9.sp, color = Lfh.Paper, weight = FontWeight.SemiBold, spacing = 0.1.em) }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Mono(
+                    "TIMELINE · ${range.first.toInt()}…${range.second.toInt()} DBFS",
+                    Modifier.weight(1f), color = Lfh.PaperDim, maxLines = 1,
+                )
+                if (zoomSteps.size > 1) {
+                    val lbl = when (zoomSpan) {
+                        null -> "TUTTO ▾"
+                        3600L -> "1H ▾"
+                        900L -> "15M ▾"
+                        else -> "3M ▾"
+                    }
+                    Box(
+                        Modifier
+                            .height(28.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (zoomSpan != null) Lfh.Orange else Lfh.Panel3)
+                            .press(Hap.TICK) { zoomIdx = (zoomIdx + 1) % zoomSteps.size }
+                            .padding(horizontal = 9.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Mono(
+                            lbl, size = 9.sp,
+                            color = if (zoomSpan != null) Lfh.Ink else Lfh.Paper,
+                            weight = FontWeight.SemiBold, spacing = 0.1.em,
+                        )
+                    }
+                }
             }
-            BoxWithConstraints(Modifier.fillMaxWidth().height(130.dp)) {
+            BoxWithConstraints(Modifier.fillMaxWidth().height(136.dp)) {
                 val wPx = (maxWidth.value * density).toInt()
-                val hPx = (130 * density).toInt()
-                // disegnata una volta (apertura, zoom): anche una notte intera sono
-                // poche decine di ms, poi lo scroll mostra solo l'immagine
-                val img = remember(b.session.id, win, wPx) {
-                    runCatching { SessionRender.timeline(b, wPx, hPx, density, win.first, win.second) }.getOrNull()
+                val hPx = (136 * density).toInt()
+                val img = remember(b.session.id, win, wPx, range, reviewBand, reviewThr) {
+                    runCatching {
+                        SessionRender.timeline(
+                            b, wPx, hPx, density, win.first, win.second,
+                            dbLo = range.first, dbHi = range.second,
+                            overrideBandEvents = reviewEvents,
+                            overrideThr = reviewBand?.let { it to reviewThr },
+                        )
+                    }.getOrNull()
                 }
                 img?.let {
                     Image(it.asImageBitmap(), "Timeline della sessione", Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
@@ -256,13 +314,13 @@ private fun SessionBody(b: SessionBundle, settings: AppSettings, live: Boolean) 
             val s = scrub
             Mono(
                 if (s == null) "Tocca o trascina la timeline" else scrubText(b, s),
-                size = 10.sp, color = if (s == null) Lfh.PaperDim else Lfh.Paper, spacing = 0.sp, maxLines = 1,
+                size = 10.sp, color = if (s == null) Lfh.PaperDim else Lfh.Paper, spacing = 0.sp, maxLines = 2,
             )
             val wfImg = remember(b.session.id, win) {
                 val sl = b.slices.filter { it.t >= win.first && it.t <= win.second + 30 }.map { it.bins }
                 WfBitmaps.fromSlices(sl)
             }
-            Canvas(Modifier.fillMaxWidth().height(70.dp).clip(RoundedCornerShape(4.dp))) {
+            Canvas(Modifier.fillMaxWidth().height(76.dp).clip(RoundedCornerShape(4.dp))) {
                 drawRect(Lfh.WfBg)
                 if (wfImg != null) {
                     drawImage(
@@ -271,56 +329,151 @@ private fun SessionBody(b: SessionBundle, settings: AppSettings, live: Boolean) 
                         filterQuality = FilterQuality.None,
                     )
                 }
+                // Guide frequenze delle bande abilitate
+                for (band in b.cfg.enabledBands()) {
+                    if (band.center < NightEngine.WF_FMIN || band.center > NightEngine.WF_FMAX) continue
+                    val yy = size.height - ((band.center - NightEngine.WF_FMIN) / (NightEngine.WF_FMAX - NightEngine.WF_FMIN) * size.height).toFloat()
+                    drawRect(Lfh.bandColor(band.id), Offset(0f, yy - 1.dp.toPx()), Size(6.dp.toPx(), 2.dp.toPx()))
+                    drawRect(Lfh.bandColor(band.id).copy(alpha = 0.18f), Offset(6.dp.toPx(), yy), Size(size.width - 6.dp.toPx(), 1f))
+                }
+                // Cursore sincronizzato con lo scrub
+                val sc = scrub
+                if (sc != null && sc in win.first..win.second) {
+                    val sx = (sc - win.first).toFloat() / maxOf(1L, win.second - win.first) * size.width
+                    drawRect(Lfh.Orange, Offset(sx - 0.75.dp.toPx(), 0f), Size(1.5.dp.toPx(), size.height))
+                }
+                monoText("20–200 HZ", 8.dp.toPx(), 10.dp.toPx(), Lfh.Paper.copy(alpha = 0.6f), 8.5.sp.toPx())
             }
         }
 
-        // ── bande ──────────────────────────────────────────────────────────
+        // ── analisi automatica (indipendente dalle soglie) ─────────────────
+        val an = analysis
+        if (an != null && an.summaryBullets.isNotEmpty()) {
+            DarkPanel(radius = 14.dp, gap = 6.dp) {
+                Mono("ANALISI AUTOMATICA · INDIPENDENTE DALLE SOGLIE", size = 9.sp, color = Lfh.Orange, weight = FontWeight.SemiBold)
+                an.summaryBullets.forEach { bullet ->
+                    Sans("• $bullet", size = 12.sp, color = Lfh.Paper, lineHeight = 17.sp)
+                }
+                // Collegamenti rapidi ai treni di impulsi rilevati
+                val trains = an.bands.flatMap { ba -> ba.pulseTrains.map { ba to it } }
+                if (trains.isNotEmpty()) {
+                    Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        trains.take(2).forEach { (ba, tr) ->
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Lfh.Panel3)
+                                    .press(Hap.TICK) { jumpTo((tr.startT + tr.endT) / 2, 180L) }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                            ) {
+                                Mono(
+                                    "ZOOM ${ba.label.uppercase()} · ${tr.pulseCount}× @ ${tr.exactPeriodS}S",
+                                    size = 9.sp, color = Lfh.Paper, weight = FontWeight.SemiBold, spacing = 0.06.em,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── bande + revisione soglia ───────────────────────────────────────
         LightCard(bg = Lfh.Key, padV = 4.dp) {
+            Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Mono("BANDE · TOCCA PER RIVEDERE LA SOGLIA", Modifier.weight(1f), size = 9.sp)
+                if (reviewBand != null) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Lfh.Ink)
+                            .press(Hap.TICK) { reviewBand = null }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) { Mono("RIPRISTINA", size = 8.sp, color = Lfh.Paper, weight = FontWeight.SemiBold) }
+                }
+            }
             b.channels.forEachIndexed { i, ch ->
-                val evs = b.events.filter { it.band == ch }
+                val reviewing = reviewBand == ch
+                val evs = if (reviewing) reviewEvents?.second.orEmpty() else b.events.filter { it.band == ch }.map {
+                    io.github.adrianss31.lowfreqhunter.engine.EventData(it.band, it.startT, it.endT, it.durationS, it.peakDb, it.avgDb, it.kind, it.metaJson)
+                }
                 val tot = evs.sumOf { it.durationS }
                 val peak = evs.mapNotNull { it.peakDb }.maxOrNull()
+                val ba = an?.bands?.firstOrNull { it.id == ch }
                 if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Color.Black.copy(alpha = 0.08f)))
                 Row(
-                    Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                    Modifier
+                        .fillMaxWidth()
+                        .press(Hap.TICK, shift = 0.dp) {
+                            if (reviewing) {
+                                reviewBand = null
+                            } else {
+                                reviewBand = ch
+                                val suggested = ba?.autoThresholdDb
+                                    ?: if (ch == Channels.VIB) b.cfg.vib.thr else b.cfg.band(ch)?.thr ?: -75.0
+                                reviewThr = suggested.coerceIn(-115.0, -20.0)
+                            }
+                        }
+                        .padding(vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Box(Modifier.size(8.dp).clip(RoundedCornerShape(2.dp)).background(Lfh.channelColor(ch)))
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Sans(b.cfg.channelLabel(ch), size = 13.sp, weight = FontWeight.SemiBold)
+                        Sans(
+                            b.cfg.channelLabel(ch) + if (reviewing) " · REVISIONE" else "",
+                            size = 13.sp, weight = FontWeight.SemiBold,
+                            color = if (reviewing) Lfh.OrangeInk else Lfh.Ink,
+                        )
                         Mono(
                             "${evs.size} eventi · ${fmtDur(tot)} attivo" +
-                                (evs.count { it.kind == EventKind.PULSE }.takeIf { it > 0 }?.let { " · $it ∿" } ?: ""),
+                                (evs.count { it.kind == EventKind.PULSE }.takeIf { it > 0 }?.let { " · $it ∿" } ?: "") +
+                                (ba?.let { " · fondo ${it.p10Db.toInt()} dB" } ?: ""),
                             size = 10.sp, spacing = 0.sp,
                         )
                     }
                     Column(horizontalAlignment = Alignment.End) {
-                        Mono(peak?.let { "MAX ${fmtDb(it)}" } ?: "—", size = 11.sp, color = Lfh.Ink, spacing = 0.sp)
-                        fmtSpl(peak, settings.calib)?.let { Mono(it, size = 9.sp, color = Lfh.InkDim, spacing = 0.sp) }
+                        Mono(peak?.let { "MAX ${fmtDb(it)}" } ?: ba?.let { "MAX ${fmtDb(it.maxDb)}" } ?: "—", size = 11.sp, color = Lfh.Ink, spacing = 0.sp)
+                        fmtSpl(peak ?: ba?.maxDb, settings.calib)?.let { Mono(it, size = 9.sp, color = Lfh.InkDim, spacing = 0.sp) }
                     }
+                }
+                if (reviewing) {
+                    StepSliderRow(
+                        "SOGLIA REVISIONE", reviewThr, -115.0, -20.0, 1.0,
+                        { "${it.toInt()} dB" },
+                    ) { v -> reviewThr = v }
                 }
             }
         }
 
-        // ── diario ─────────────────────────────────────────────────────────
+        // ── diario (tutti gli eventi + note, cliccabili per saltare lì) ────
         LightCard(bg = Lfh.Key, gap = 2.dp) {
-            Mono("DIARIO DELLA SESSIONE", Modifier.padding(bottom = 4.dp), size = 9.sp)
+            Mono("DIARIO DELLA SESSIONE · TOCCA PER ZOOMARE", Modifier.padding(bottom = 4.dp), size = 9.sp)
             val diary = buildList {
                 for (m in b.markers) {
                     if (m.origin.startsWith("nota: ")) add(Triple(m.t, "NOTA" to Lfh.Ink, m.origin.removePrefix("nota: ")))
-                    else add(Triple(m.t, "MARKER" to Lfh.Ink, if (m.origin == "pc") "lo sento adesso (dal PC)" else "lo sento adesso"))
+                    else add(Triple(m.t, "MARKER" to Lfh.OrangeInk, if (m.origin == "pc") "lo sento adesso (dal PC)" else "lo sento adesso"))
                 }
                 for (g in b.gaps) add(Triple(g.startT, "INTERRUZ." to Lfh.OrangeInk, "${fmtDur(g.durationS)} senza audio"))
-                for (e in b.events) {
-                    if (e.durationS < 20 * 60) continue
-                    add(Triple(e.startT, "EVENTO ${b.cfg.channelShort(e.band)}" to Lfh.InkDim, "${fmtDur(e.durationS)} · max ${fmtDb(e.peakDb)}"))
+                for (e in b.events.sortedByDescending { it.durationS }.take(20)) {
+                    val pm = if (e.metaJson.length > 2) runCatching { SessionBundle.jsonLenient.decodeFromString<PulseMeta>(e.metaJson) }.getOrNull() else null
+                    val tag = if (e.kind == EventKind.PULSE) "∿ ${b.cfg.channelShort(e.band)}" else "EVENTO ${b.cfg.channelShort(e.band)}"
+                    val detail = buildString {
+                        append(fmtDur(e.durationS))
+                        e.peakDb?.let { append(" · max ${fmtDb(it)}") }
+                        if (pm != null) {
+                            append(" · ${pm.burstCount}×")
+                            pm.medianPeriodS?.let { append(" @ ${"%.1f".format(it)}s") }
+                        }
+                    }
+                    add(Triple(e.startT, tag to if (e.kind == EventKind.PULSE) Lfh.OrangeInk else Lfh.InkDim, detail))
                 }
             }.sortedBy { it.first }
             if (diary.isEmpty()) {
-                DiaryRow("—", "", Lfh.Ink, "Nessuna nota o interruzione")
+                DiaryRow("—", "", Lfh.Ink, "Nessuna nota, evento o interruzione")
             } else {
-                diary.forEach { (t, k, text) -> DiaryRow(fmtClockShort(t * 1000), k.first, k.second, text) }
+                diary.forEach { (t, k, text) ->
+                    DiaryRow(fmtClockShort(t * 1000), k.first, k.second, text) { jumpTo(t, 900L) }
+                }
             }
         }
 
@@ -351,20 +504,43 @@ private fun SessionBody(b: SessionBundle, settings: AppSettings, live: Boolean) 
             }
         }
         val base = Exporter.baseName(b)
+        var dossierBusy by remember(b.session.id) { mutableStateOf(false) }
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            TextKey(
+                if (dossierBusy) "PREPARAZIONE DOSSIER…" else "DOSSIER LLM (ZIP · ANALISI + CAMPIONI)",
+                Modifier.fillMaxWidth().height(50.dp),
+                bg = Lfh.Orange,
+                hap = Hap.HEAVY,
+            ) {
+                if (dossierBusy) return@TextKey
+                if (live || b.session.endedAt == null) {
+                    shell.toast("Ferma prima la registrazione per creare il dossier")
+                    return@TextKey
+                }
+                dossierBusy = true
+                BgScope.launch {
+                    runCatching {
+                        val file = LlmExporter.export(ctx, listOf(b.session.id), raw = true, audio = b.clips.isNotEmpty())
+                        Exporter.shareFile(ctx, file, "application/zip")
+                    }.onFailure {
+                        withContext(Dispatchers.Main) { shell.toast("Errore dossier: ${it.message}") }
+                    }
+                    withContext(Dispatchers.Main) { dossierBusy = false }
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                TextKey("REPORT PNG", Modifier.weight(1f).height(48.dp), bg = Lfh.Orange) {
+                TextKey("REPORT PNG", Modifier.weight(1f).height(46.dp)) {
                     export("${base}_report.png", "image/png") { Exporter.reportPng(b, settings.calib) }
                 }
-                TextKey("JSON", Modifier.weight(1f).height(48.dp)) {
+                TextKey("JSON", Modifier.weight(1f).height(46.dp)) {
                     export("$base.json", "application/json") { Exporter.json(b, settings.calib).toByteArray() }
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                TextKey("CSV EVENTI", Modifier.weight(1f).height(48.dp)) {
+                TextKey("CSV EVENTI", Modifier.weight(1f).height(46.dp)) {
                     export("${base}_eventi.csv", "text/csv") { Exporter.eventsCsv(b).toByteArray() }
                 }
-                TextKey("CSV CAMPIONI", Modifier.weight(1f).height(48.dp)) {
+                TextKey("CSV CAMPIONI", Modifier.weight(1f).height(46.dp)) {
                     export("${base}_campioni.csv", "text/csv") { Exporter.samplesCsv(b).toByteArray() }
                 }
             }
@@ -414,8 +590,12 @@ private fun scrubText(b: SessionBundle, t: Long): String {
 }
 
 @Composable
-private fun DiaryRow(t: String, k: String, kc: Color, text: String) {
-    Column {
+private fun DiaryRow(t: String, k: String, kc: Color, text: String, onClick: (() -> Unit)? = null) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .then(if (onClick != null) Modifier.press(Hap.TICK, shift = 0.dp, onClick = onClick) else Modifier),
+    ) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(Color.Black.copy(alpha = 0.07f)))
         Row(Modifier.padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Mono(t, Modifier.width(38.dp).alignByBaseline(), size = 11.sp, spacing = 0.sp)

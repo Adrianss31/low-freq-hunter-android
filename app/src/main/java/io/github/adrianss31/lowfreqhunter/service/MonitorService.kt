@@ -17,6 +17,7 @@ import androidx.core.content.ContextCompat
 import io.github.adrianss31.lowfreqhunter.MainActivity
 import io.github.adrianss31.lowfreqhunter.audio.CaptureEngine
 import io.github.adrianss31.lowfreqhunter.audio.ClipWriter
+import io.github.adrianss31.lowfreqhunter.audio.PcmRingBuffer
 import io.github.adrianss31.lowfreqhunter.data.AppSettings
 import io.github.adrianss31.lowfreqhunter.data.LfhDb
 import io.github.adrianss31.lowfreqhunter.data.SessionRecorder
@@ -103,7 +104,10 @@ class MonitorService : Service() {
     private var listenMode = false
     private var evCount = 0
     private var clipCount = 0
-    private var clipWriter: ClipWriter? = null
+    @Volatile private var clipWriter: ClipWriter? = null
+    @Volatile private var preRoll: PcmRingBuffer? = null
+    @Volatile private var lastVibBands: Map<String, Double> = emptyMap()
+    @Volatile private var lastVibRate: Int = 0
     private var finalizing = false
     fun engineConfig(): EngineCfg = cfg
 
@@ -239,7 +243,17 @@ class MonitorService : Service() {
 
         if (cfg.vib.enabled) {
             val v = VibrationEngine(this)
-            if (v.start({ db -> engine?.vibDb = db })) vib = v
+            val targets = cfg.enabledBands().associate { it.id to it.center }
+            if (v.start(
+                    onLevel = { db -> engine?.vibDb = db },
+                    targets = targets,
+                    tuned = cfg.vib.bandTuned,
+                    onReading = { r ->
+                        lastVibBands = r.bandDb
+                        lastVibRate = r.sampleRateHz
+                    },
+                )
+            ) vib = v
         }
 
         // batteria nel motore + refresh notifica + watchdog cattura: se il
@@ -282,6 +296,18 @@ class MonitorService : Service() {
 
     private fun startCapture(cap: CaptureEngine): Boolean {
         cap.onError = { MonitorBus.error.value = it }
+        if (cfg.clipsEnabled) {
+            val preS = minOf(25, cfg.minOnS + 3)
+            val rb = PcmRingBuffer(cap.actualSampleRate * preS)
+            preRoll = rb
+            cap.pcmTap = { pcm, n ->
+                rb.push(pcm, n)
+                clipWriter?.append(pcm, n)
+            }
+        } else {
+            preRoll = null
+            cap.pcmTap = null
+        }
         return cap.start(scope) { spec, binHz, nowMs ->
             synchronized(chainLock) {
                 if (!running || capture !== cap) return@start
@@ -304,9 +330,9 @@ class MonitorService : Service() {
         val cap = capture ?: return
         val now = System.currentTimeMillis()
         nextSplitMs = nextSplitAfter(now)
-        capture?.pcmTap = null
         clipWriter?.let { runCatching { it.close() } }
         clipWriter = null
+        preRoll?.clear()
         finishEngine(now)
         finishRecorder()
 
@@ -352,9 +378,9 @@ class MonitorService : Service() {
     private fun restartChain(newCfg: EngineCfg) = synchronized(chainLock) {
         if (!running) return
         val now = System.currentTimeMillis()
-        capture?.pcmTap = null
         clipWriter?.let { runCatching { it.close() } }
         clipWriter = null
+        preRoll?.clear()
         capture?.stop()
         vib?.stop()
         vib = null
@@ -388,7 +414,17 @@ class MonitorService : Service() {
         engine = eng
         if (cfg.vib.enabled) {
             val v = VibrationEngine(this)
-            if (v.start({ db -> engine?.vibDb = db })) vib = v
+            val targets = cfg.enabledBands().associate { it.id to it.center }
+            if (v.start(
+                    onLevel = { db -> engine?.vibDb = db },
+                    targets = targets,
+                    tuned = cfg.vib.bandTuned,
+                    onReading = { r ->
+                        lastVibBands = r.bandDb
+                        lastVibRate = r.sampleRateHz
+                    },
+                )
+            ) vib = v
         }
         if (!startCapture(cap)) {
             MonitorBus.error.value = "Microfono non disponibile dopo il cambio impostazioni."
@@ -433,7 +469,7 @@ class MonitorService : Service() {
     private fun preloadSession(dao: io.github.adrianss31.lowfreqhunter.data.LfhDao, id: String) {
         scope.launch(Dispatchers.IO) {
             runCatching {
-                val evs = dao.events(id).map { EventData(it.band, it.startT, it.endT, it.durationS, it.peakDb, it.avgDb, it.kind) }
+                val evs = dao.events(id).map { EventData(it.band, it.startT, it.endT, it.durationS, it.peakDb, it.avgDb, it.kind, it.metaJson) }
                 val marks = dao.markers(id)
                 val sl = dao.slices(id).map { Pair(it.t, it.bins) }
                 if (MonitorBus.state.value.sessionId != id) return@launch
@@ -459,10 +495,12 @@ class MonitorService : Service() {
      *  numeri e i meter respirano invece di saltellare a ogni spettro. */
     private fun publishLive(spec: FloatArray, binHz: Double, nowMs: Long, eng: NightEngine) {
         val levels = HashMap<String, Double>()
+        val proms = HashMap<String, Double>()
         val active = HashMap<String, Long>()
         for (b in cfg.enabledBands()) {
             val raw = Bands.bandDb(spec, binHz, b.lo, b.hi)
             levels[b.id] = uiLevels.getOrPut(b.id) { Ema(UI_TAU_S) }.push(raw, nowMs)
+            proms[b.id] = Bands.bandProminenceDb(spec, binHz, b.lo, b.hi)
             eng.activeSince(b.id)?.let { active[b.id] = it }
         }
         if (cfg.vib.enabled) {
@@ -474,7 +512,10 @@ class MonitorService : Service() {
             eventsCount = evCount,
             activeBands = active,
             levels = levels,
+            prominences = proms,
             vibDb = eng.vibDb?.let { uiVib.push(it, nowMs) },
+            vibBands = lastVibBands,
+            vibSampleRateHz = lastVibRate,
             ref = uiRef.push(Bands.bandDb(spec, binHz, NightEngine.REF_LO, NightEngine.REF_HI), nowMs),
             domHz = dom,
             batteryPct = eng.batteryPct,
@@ -508,7 +549,7 @@ class MonitorService : Service() {
         recorder = null
     }
 
-    // ── Clip WAV sugli eventi ───────────────────────────────────────────────
+    // ── Clip WAV sugli eventi (con pre-roll dello spunto iniziale) ─────────
     private fun maybeStartClip(band: String, startT: Long) {
         if (!running || finalizing || !cfg.clipsEnabled || band == Channels.VIB) return
         if (clipWriter != null || clipCount >= cfg.clipsMax) return
@@ -516,19 +557,25 @@ class MonitorService : Service() {
         val cap = capture ?: return
         val dir = File(filesDir, "clips").apply { mkdirs() }
         val file = File(dir, "${rec.sessionId}_${band}_$startT.wav")
-        val writer = ClipWriter(file, cap.actualSampleRate, cfg.clipSeconds)
-        runCatching { writer.open() }.onFailure { return }
+        val pre = preRoll?.snapshot() ?: FloatArray(0)
+        val preS = if (cap.actualSampleRate > 0) (pre.size / cap.actualSampleRate) else 0
+        val writer = ClipWriter(file, cap.actualSampleRate, cfg.clipSeconds + preS)
+        runCatching {
+            writer.open()
+            if (pre.isNotEmpty()) writer.append(pre, pre.size)
+        }.onFailure {
+            runCatching { writer.close() }
+            return
+        }
         rec.addClip(band, startT, file.absolutePath, "audio/wav")
         clipWriter = writer
         clipCount++
-        cap.pcmTap = { pcm, n -> writer.append(pcm, n) }
         scope.launch {
             delay(cfg.clipSeconds * 1000L)
             synchronized(chainLock) {
                 if (writer === clipWriter) {
-                    cap.pcmTap = null
-                    runCatching { writer.close() }
                     clipWriter = null
+                    runCatching { writer.close() }
                 }
             }
         }
@@ -551,9 +598,12 @@ class MonitorService : Service() {
         finishEngine(System.currentTimeMillis())
         clipWriter?.let { runCatching { it.close() } }
         clipWriter = null
+        preRoll = null
+        lastVibBands = emptyMap()
+        lastVibRate = 0
         finishRecorder()
         MonitorBus.spectrum.value = null
-        MonitorBus.state.update { it.copy(running = false, mode = "", activeBands = emptyMap(), levels = emptyMap(), vibDb = null) }
+        MonitorBus.state.update { it.copy(running = false, mode = "", activeBands = emptyMap(), levels = emptyMap(), prominences = emptyMap(), vibDb = null, vibBands = emptyMap(), vibSampleRateHz = 0) }
         LanDashboardService.stopIfIdle(this)
         wakeLock?.release()
         wakeLock = null

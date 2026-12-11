@@ -22,6 +22,8 @@ data class BandCfg(
 data class VibCfg(
     val enabled: Boolean = false,
     val thr: Double = -55.0,
+    /** Se true, filtra l'accelerometro (Goertzel) sulle stesse frequenze delle bande audio. */
+    val bandTuned: Boolean = true,
 )
 
 @Serializable
@@ -33,6 +35,12 @@ data class EngineCfg(
     val minOnS: Int = 10,
     val minOffS: Int = 15,
     val hystDb: Double = 3.0,
+    /**
+     * Prominenza tonale minima (dB sopra le spalle laterali) per aprire un evento.
+     * 0 = disattivato (solo soglia assoluta dBFS). Valori tipici: 4–8 dB per
+     * ignorare rumori broadband (traffico, porte) tenendo i ronzii tonali deboli.
+     */
+    val minProminenceDb: Double = 0.0,
     val fftSize: Int = 32768,
     val smoothNight: Double = 0.3,
     val smoothLive: Double = 0.5,
@@ -88,6 +96,17 @@ data class SampleData(
     val domHz: Double,              // frequenza dominante 20–200 Hz
     val vibDb: Double?,             // canale V (dB rel 1 g), null se disattivo
     val battPct: Int?,              // livello batteria
+    val prom: Map<String, Double> = emptyMap(), // prominenza tonale per banda (dB)
+)
+
+/** Statistiche strutturate di un evento pulsante (raffiche ripetute). */
+@Serializable
+data class PulseMeta(
+    val burstCount: Int,
+    val medianPeriodS: Double? = null,
+    val periodJitterS: Double? = null,
+    val medianOnS: Double? = null,
+    val dutyCyclePct: Double? = null,
 )
 
 data class EventData(
@@ -98,4 +117,5 @@ data class EventData(
     val peakDb: Double?,
     val avgDb: Double?,
     val kind: String = EventKind.STEADY,
+    val metaJson: String = "{}",    // metadati opzionali (es. PulseMeta)
 )

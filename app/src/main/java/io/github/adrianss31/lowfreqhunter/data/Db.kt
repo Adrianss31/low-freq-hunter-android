@@ -41,6 +41,7 @@ data class SampleEntity(
     val domHz: Double,
     val vibDb: Double?,           // canale V, dB rel 1 g
     val battPct: Int?,
+    @ColumnInfo(defaultValue = "'{}'") val promJson: String = "{}", // Map<bandId, prominenza dB>
 )
 
 @Entity(tableName = "events")
@@ -54,6 +55,7 @@ data class EventEntity(
     val peakDb: Double?,
     val avgDb: Double?,
     @ColumnInfo(defaultValue = "steady") val kind: String = "steady",  // "steady" | "pulse"
+    @ColumnInfo(defaultValue = "'{}'") val metaJson: String = "{}",    // metadati (es. PulseMeta)
 )
 
 @Entity(tableName = "slices", primaryKeys = ["sessionId", "t"])
@@ -251,7 +253,7 @@ interface LfhDao {
         SliceEntity::class, MarkerEntity::class, ClipEntity::class,
         SurveyEntity::class, SurveyPointEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class LfhDb : RoomDatabase() {
@@ -291,12 +293,20 @@ abstract class LfhDb : RoomDatabase() {
             }
         }
 
+        // v4 → v5: prominenza tonale sui campioni e metadati strutturati (periodicità) sugli eventi.
+        internal val MIGRATION_4_5 = object : androidx.room.migration.Migration(4, 5) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE samples ADD COLUMN promJson TEXT NOT NULL DEFAULT '{}'")
+                db.execSQL("ALTER TABLE events ADD COLUMN metaJson TEXT NOT NULL DEFAULT '{}'")
+            }
+        }
+
         @Volatile private var instance: LfhDb? = null
 
         fun get(context: Context): LfhDb =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(context.applicationContext, LfhDb::class.java, "lfh.db")
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { instance = it }
             }

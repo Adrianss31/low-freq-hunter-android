@@ -18,6 +18,8 @@ import io.github.adrianss31.lowfreqhunter.engine.Channels
 import io.github.adrianss31.lowfreqhunter.engine.EngineCfg
 import io.github.adrianss31.lowfreqhunter.engine.NightEngine
 import io.github.adrianss31.lowfreqhunter.engine.Palette
+import io.github.adrianss31.lowfreqhunter.engine.PulseMeta
+import io.github.adrianss31.lowfreqhunter.engine.SessionAnalyzer
 import io.github.adrianss31.lowfreqhunter.ui.fmtClock
 import io.github.adrianss31.lowfreqhunter.ui.fmtDate
 import io.github.adrianss31.lowfreqhunter.ui.fmtDur
@@ -46,6 +48,23 @@ class SessionBundle(
 ) {
     val levels: List<Map<String, Double>> by lazy {
         samples.map { runCatching { jsonLenient.decodeFromString<Map<String, Double>>(it.lvJson) }.getOrDefault(emptyMap()) }
+    }
+
+    val prominences: List<Map<String, Double>> by lazy {
+        samples.map { s ->
+            if (s.promJson.length <= 2) emptyMap()
+            else runCatching { jsonLenient.decodeFromString<Map<String, Double>>(s.promJson) }.getOrDefault(emptyMap())
+        }
+    }
+
+    fun analyzerSamples(): List<SessionAnalyzer.Sample> =
+        samples.indices.map { i ->
+            val s = samples[i]
+            SessionAnalyzer.Sample(s.t, levels[i], s.ref, s.domHz, s.vibDb, prominences[i])
+        }
+
+    val analysis: SessionAnalyzer.SessionAnalysis by lazy {
+        SessionAnalyzer.analyze(analyzerSamples(), cfg)
     }
 
     /** Canali con corsia in timeline: bande attive nella sessione + V se presente. */
@@ -88,32 +107,44 @@ object Exporter {
 
     // ── CSV ─────────────────────────────────────────────────────────────────
     fun eventsCsv(b: SessionBundle): String {
-        val sb = StringBuilder("index,band,center_hz,width_hz,threshold_dbfs,start_iso,end_iso,duration_s,peak_db,avg_db,kind\n")
+        val sb = StringBuilder("index,band,center_hz,width_hz,threshold_dbfs,start_iso,end_iso,duration_s,peak_db,avg_db,kind,burst_count,period_s,jitter_s,on_s,duty_pct\n")
         var n = 0
         for (ev in (b.events + b.gaps).sortedBy { it.startT }) {
             if (ev.band == Channels.GAP) {
-                sb.append(",GAP,,,,${isoUtc(ev.startT)},${isoUtc(ev.endT)},${ev.durationS},,,\n")
+                sb.append(",GAP,,,,${isoUtc(ev.startT)},${isoUtc(ev.endT)},${ev.durationS},,,,,,,,\n")
             } else {
                 n++
                 val bc = b.cfg.band(ev.band)
                 val thr = if (ev.band == Channels.VIB) b.cfg.vib.thr else bc?.thr
+                val pm = if (ev.metaJson.length > 2) runCatching { SessionBundle.jsonLenient.decodeFromString<PulseMeta>(ev.metaJson) }.getOrNull() else null
                 sb.append("$n,${ev.band},${bc?.center?.toInt() ?: ""},${bc?.width?.toInt() ?: ""},${thr ?: ""},")
                 sb.append("${isoUtc(ev.startT)},${isoUtc(ev.endT)},${ev.durationS},")
-                sb.append("${ev.peakDb?.let { "%.2f".format(Locale.US, it) } ?: ""},${ev.avgDb?.let { "%.2f".format(Locale.US, it) } ?: ""},${ev.kind}\n")
+                sb.append("${ev.peakDb?.let { "%.2f".format(Locale.US, it) } ?: ""},${ev.avgDb?.let { "%.2f".format(Locale.US, it) } ?: ""},${ev.kind},")
+                sb.append("${pm?.burstCount ?: ""},${pm?.medianPeriodS?.let { "%.2f".format(Locale.US, it) } ?: ""},")
+                sb.append("${pm?.periodJitterS?.let { "%.2f".format(Locale.US, it) } ?: ""},${pm?.medianOnS?.let { "%.2f".format(Locale.US, it) } ?: ""},")
+                sb.append("${pm?.dutyCyclePct?.let { "%.1f".format(Locale.US, it) } ?: ""}\n")
             }
         }
         return sb.toString()
     }
 
     fun samplesCsv(b: SessionBundle): String {
-        val bandIds = b.cfg.bands.map { it.id }
+        val bands = b.cfg.bands
+        val hasProm = b.prominences.any { it.isNotEmpty() }
         val sb = StringBuilder("t_iso,t_epoch_s")
-        for (id in bandIds) sb.append(",band_${id}_dbfs")
+        for (band in bands) sb.append(",band_${band.id}_${band.center.toInt()}hz_dbfs")
+        if (hasProm) {
+            for (band in bands) sb.append(",prom_${band.id}_${band.center.toInt()}hz_db")
+        }
         sb.append(",broadband_20_500_dbfs,dominant_hz,vib_db_rel_g,battery_pct\n")
         b.samples.forEachIndexed { i, s ->
             sb.append("${isoUtc(s.t)},${s.t}")
             val lv = b.levels[i]
-            for (id in bandIds) sb.append(",${lv[id]?.let { "%.2f".format(Locale.US, it) } ?: ""}")
+            for (band in bands) sb.append(",${lv[band.id]?.let { "%.2f".format(Locale.US, it) } ?: ""}")
+            if (hasProm) {
+                val pr = b.prominences[i]
+                for (band in bands) sb.append(",${pr[band.id]?.let { "%.1f".format(Locale.US, it) } ?: ""}")
+            }
             sb.append(",${"%.2f".format(Locale.US, s.ref)},${s.domHz}")
             sb.append(",${s.vibDb?.let { "%.2f".format(Locale.US, it) } ?: ""},${s.battPct ?: ""}\n")
         }
@@ -130,6 +161,9 @@ object Exporter {
             e.peakDb?.let { put("peak_db", it) }
             e.avgDb?.let { put("avg_db", it) }
             put("kind", e.kind)
+            if (e.metaJson.length > 2) {
+                runCatching { SessionBundle.jsonLenient.parseToJsonElement(e.metaJson) }.getOrNull()?.let { put("meta", it) }
+            }
         }
         val root = buildJsonObject {
             put("app", "low-freq-hunter-android")

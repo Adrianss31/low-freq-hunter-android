@@ -18,7 +18,10 @@ object MonitorBus {
         val eventsCount: Int = 0,
         val activeBands: Map<String, Long> = emptyMap(),  // banda → attiva da (epoch s)
         val levels: Map<String, Double> = emptyMap(),     // livelli istantanei per banda
+        val prominences: Map<String, Double> = emptyMap(), // prominenza tonale (dB) per banda
         val vibDb: Double? = null,
+        val vibBands: Map<String, Double> = emptyMap(),   // Goertzel vibrazioni per banda
+        val vibSampleRateHz: Int = 0,
         val ref: Double = -120.0,
         val domHz: Double = 0.0,
         val audioSource: String = "",

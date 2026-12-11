@@ -206,6 +206,50 @@ fun MonitorScreen() {
     val textSmoother = remember { TextLevels() }
     val txt: Map<String, Double> = frame?.let { textSmoother.push(it, bands) } ?: emptyMap()
     val dom = if (bus.running) bus.domHz else localDom
+    val selProm: Double? = selB?.takeIf { it.enabled }?.let { b ->
+        if (bus.running) bus.prominences[b.id]
+        else frame?.let { f -> Bands.bandProminenceDb(f.spec, f.binHz, b.lo, b.hi) }
+    }
+    var calBusy by remember { mutableStateOf(false) }
+    fun calibrateFromFloor(targetBandId: String? = null) {
+        if (calBusy) return
+        if (frame == null) {
+            shell.toast("Nessun segnale dal microfono")
+            return
+        }
+        calBusy = true
+        scope.launch {
+            try {
+                val samplesByBand = HashMap<String, ArrayList<Double>>()
+                val targets = if (targetBandId != null) bands.filter { it.id == targetBandId } else bands.filter { it.enabled }
+                repeat(16) { // ~4 s @ 4 Hz
+                    frame?.let { f ->
+                        for (b in targets) {
+                            samplesByBand.getOrPut(b.id) { ArrayList() }.add(Bands.bandDb(f.spec, f.binHz, b.lo, b.hi))
+                        }
+                    }
+                    delay(250)
+                }
+                val updated = bands.map { b ->
+                    val vs = samplesByBand[b.id]
+                    if (vs.isNullOrEmpty()) b
+                    else {
+                        vs.sort()
+                        val med = vs[vs.size / 2]
+                        val newThr = (med + 6.0).roundToInt().toDouble().coerceIn(-115.0, -20.0)
+                        b.copy(thr = newThr)
+                    }
+                }
+                setBands(updated)
+                shell.toast(
+                    if (targetBandId != null) "Soglia tarata a fondo + 6 dB"
+                    else "Soglie tarate su fondo attuale (+6 dB)",
+                )
+            } finally {
+                calBusy = false
+            }
+        }
+    }
 
     Column(
         Modifier
@@ -247,7 +291,11 @@ fun MonitorScreen() {
                 )
                 Column(Modifier.weight(1f).padding(bottom = 2.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Mono("DBFS · ${selB?.let { "${it.center.toInt()} HZ" } ?: "—"}", color = Lfh.Paper, maxLines = 1)
-                    Mono("DOM ${if (dom > 0) "%.1f".format(dom) else "—"} HZ", color = Lfh.PaperDim, maxLines = 1)
+                    Mono(
+                        "DOM ${if (dom > 0) "%.1f".format(dom) else "—"} HZ" +
+                            (selProm?.let { " · SNR +${"%.0f".format(it)}" } ?: ""),
+                        color = Lfh.PaperDim, maxLines = 1,
+                    )
                     fmtSpl(v, settings.calib)?.let { Mono("${it.uppercase()} (STIMA)", color = Lfh.Amber, maxLines = 1) }
                 }
             }
@@ -348,8 +396,25 @@ fun MonitorScreen() {
                 StepSliderRow("LARGHEZZA", b.width, 1.0, 30.0, 1.0, { "±${it.toInt()} Hz" }) { v ->
                     patchBand(b.id) { it.copy(width = v) }
                 }
-                StepSliderRow("SOGLIA", b.thr, -100.0, -20.0, 1.0, { "${it.toInt()} dB" }) { v ->
+                StepSliderRow("SOGLIA", b.thr, -115.0, -20.0, 1.0, { "${it.toInt()} dB" }) { v ->
                     patchBand(b.id) { it.copy(thr = v) }
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    TextKey("AGGANCIA PICCO", Modifier.weight(1f).height(38.dp), bg = Lfh.Card, radius = 8.dp, size = 9.sp) {
+                        if (dom in 10.0..specMax) {
+                            patchBand(b.id) { it.copy(center = dom.roundToInt().toDouble()) }
+                            shell.toast("Banda centrata su ${dom.roundToInt()} Hz")
+                        } else {
+                            shell.toast("Nessun picco valido in banda")
+                        }
+                    }
+                    TextKey(
+                        if (calBusy) "TARATURA 4S…" else "TARA DA FONDO (+6)",
+                        Modifier.weight(1f).height(38.dp), bg = Lfh.Card, radius = 8.dp, size = 9.sp,
+                    ) { calibrateFromFloor(b.id) }
                 }
                 if (rec) {
                     Mono(
@@ -465,7 +530,7 @@ private fun LiveSpectrum(
                                 patch(tgt.id) { it.copy(center = c) }
                             }
                         } else {
-                            val t = (tgt.thr - d.y / (h - 18.dp.toPx()) * 70).roundToInt().toDouble().coerceIn(-100.0, -20.0)
+                            val t = (tgt.thr - d.y / (h - 18.dp.toPx()) * 90).roundToInt().toDouble().coerceIn(-115.0, -20.0)
                             if (t != lastT) {
                                 lastT = t
                                 Haptics.tick(view)
@@ -493,7 +558,7 @@ private fun DrawScope.drawLiveSpectrum(
     val h = size.height
     val ph = h - 14.dp.toPx()
     val top = 4.dp.toPx()
-    fun y(v: Double) = (ph - (v.coerceIn(-100.0, -30.0) + 100.0) / 70.0 * (ph - top)).toFloat()
+    fun y(v: Double) = (ph - (v.coerceIn(-115.0, -25.0) + 115.0) / 90.0 * (ph - top)).toFloat()
     fun x(hz: Double) = (hz / fx * w).toFloat()
     val labPx = 9.sp.toPx()
 
@@ -510,7 +575,7 @@ private fun DrawScope.drawLiveSpectrum(
         monoText("$g", gx, h - 2.dp.toPx(), Lfh.PaperFaint, labPx, Paint.Align.CENTER)
         g += step
     }
-    for (v in listOf(-40.0, -60.0, -80.0)) drawRect(Lfh.Paper.copy(alpha = 0.04f), Offset(0f, y(v)), Size(w, 1f))
+    for (v in listOf(-40.0, -60.0, -80.0, -100.0)) drawRect(Lfh.Paper.copy(alpha = 0.04f), Offset(0f, y(v)), Size(w, 1f))
 
     // bande
     for (b in bands) {
@@ -645,8 +710,8 @@ private fun BandChip(b: BandCfg, v: Double?, on: Boolean, onClick: () -> Unit) {
                 if (b.enabled) Mono("DBFS", size = 8.sp, color = if (on) Lfh.PaperDim else Lfh.InkDim, spacing = 0.sp)
             }
             MiniMeter(
-                frac = if (b.enabled && v != null) ((v + 90) / 60).toFloat() else 0f,
-                thrFrac = ((b.thr + 90) / 60).toFloat(),
+                frac = if (b.enabled && v != null) ((v + 110) / 80).toFloat() else 0f,
+                thrFrac = ((b.thr + 110) / 80).toFloat(),
                 color = col.copy(alpha = if (b.enabled) 1f else 0.3f),
                 track = if (on) Color(0xFF33322E) else Color.Black.copy(alpha = 0.1f),
                 mark = fg,
@@ -668,8 +733,8 @@ private fun VibChip(v: Double?, thr: Double, onClick: () -> Unit) {
                 Mono("DB", size = 8.sp, spacing = 0.sp)
             }
             MiniMeter(
-                frac = v?.let { ((it + 90) / 60).toFloat() } ?: 0f,
-                thrFrac = ((thr + 90) / 60).toFloat(),
+                frac = v?.let { ((it + 110) / 80).toFloat() } ?: 0f,
+                thrFrac = ((thr + 110) / 80).toFloat(),
                 color = Lfh.VibColor, track = Color.Black.copy(alpha = 0.1f), mark = Lfh.Ink,
             )
         }
@@ -778,10 +843,37 @@ private fun SessionCard(settings: AppSettings, bus: MonitorBus.State, now: Long)
             }
             for ((t, _) in notes) drawRect(Color.White, Offset(xs(t), 0f), Size(1.5.dp.toPx(), size.height))
         }
+        // Tag 1-tap rapidi per annotare prove e percezione senza tastiera
+        Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            for ((lbl, payload) in listOf(
+                "● LO SENTO" to "button",
+                "⚡ GENERALE" to "nota: staccato generale",
+                "⏹ SMESSO" to "nota: appena smesso",
+                "🪟 FINESTRA" to "nota: finestra aperta/chiusa",
+            )) {
+                Key(
+                    Modifier.weight(1f).height(34.dp),
+                    bg = if (payload == "button") Lfh.Orange else Lfh.Panel3,
+                    radius = 7.dp,
+                    depth = 1.dp,
+                    hap = Hap.HEAVY,
+                    onClick = {
+                        MonitorService.instance?.addMarker(payload)
+                        shell.toast("Segnato · ${fmtClockShort(System.currentTimeMillis())}")
+                    },
+                ) {
+                    Mono(
+                        lbl, size = 8.sp,
+                        color = if (payload == "button") Lfh.Ink else Lfh.Paper,
+                        weight = FontWeight.SemiBold, spacing = 0.04.em, maxLines = 1,
+                    )
+                }
+            }
+        }
         val keyBg by animateColorAsState(if (noteOpen) Lfh.Panel3 else Lfh.Key, label = "noteBg")
-        Key(Modifier.fillMaxWidth().height(44.dp).padding(top = 2.dp), bg = keyBg, depth = if (noteOpen) 0.dp else 2.dp, onClick = { noteOpen = !noteOpen }) {
+        Key(Modifier.fillMaxWidth().height(42.dp), bg = keyBg, depth = if (noteOpen) 0.dp else 2.dp, onClick = { noteOpen = !noteOpen }) {
             Mono(
-                if (noteOpen) "CHIUDI" else "+ NOTA CON ORARIO", size = 10.sp,
+                if (noteOpen) "CHIUDI" else "+ NOTA PERSONALIZZATA", size = 10.sp,
                 color = if (noteOpen) Lfh.Paper else Lfh.Ink, weight = FontWeight.SemiBold,
             )
         }

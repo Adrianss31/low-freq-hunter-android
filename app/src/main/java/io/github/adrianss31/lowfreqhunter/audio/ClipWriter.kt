@@ -6,6 +6,53 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
+ * Ring buffer circolare di PCM float per il pre-roll delle clip: conserva gli
+ * ultimi [capacity] campioni così all'apertura di un evento (dopo minOnS) la
+ * clip WAV include anche lo spunto di accensione.
+ */
+class PcmRingBuffer(private val capacity: Int) {
+    private val buf = FloatArray(capacity.coerceAtLeast(1))
+    private var head = 0
+    private var filled = 0
+
+    @Synchronized
+    fun push(pcm: FloatArray, n: Int) {
+        val count = minOf(n, pcm.size)
+        if (count <= 0) return
+        if (count >= buf.size) {
+            System.arraycopy(pcm, count - buf.size, buf, 0, buf.size)
+            head = 0
+            filled = buf.size
+            return
+        }
+        val first = minOf(count, buf.size - head)
+        System.arraycopy(pcm, 0, buf, head, first)
+        val rem = count - first
+        if (rem > 0) System.arraycopy(pcm, first, buf, 0, rem)
+        head = (head + count) % buf.size
+        filled = minOf(buf.size, filled + count)
+    }
+
+    @Synchronized
+    fun snapshot(): FloatArray {
+        val out = FloatArray(filled)
+        if (filled == 0) return out
+        val start = (head - filled + buf.size) % buf.size
+        val first = minOf(filled, buf.size - start)
+        System.arraycopy(buf, start, out, 0, first)
+        val rem = filled - first
+        if (rem > 0) System.arraycopy(buf, 0, out, first, rem)
+        return out
+    }
+
+    @Synchronized
+    fun clear() {
+        head = 0
+        filled = 0
+    }
+}
+
+/**
  * Scrive una clip WAV 16-bit mono dal PCM float della cattura in corso.
  * WAV invece di AAC: nessun codec, nessun secondo handle sul microfono,
  * riproducibile ovunque (~1.9 MB per 20 s a 48 kHz).
