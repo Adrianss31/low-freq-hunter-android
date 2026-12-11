@@ -257,4 +257,52 @@ class EnhancementsTest {
         file.delete()
         Unit
     }
+
+    @Test fun sessionAnalyzerDetectsReversalPeriodicCycleAndFiltersDaytimeBroadband() {
+        val cfg = EngineCfg(
+            bands = listOf(
+                BandCfg("A", center = 50.0, width = 5.0, thr = -80.0),
+                BandCfg("B", center = 100.0, width = 5.0, thr = -80.0),
+                BandCfg("C", center = 120.0, width = 5.0, thr = -80.0),
+            ),
+        )
+        // 6 consecutive cycles of 121 s on band B (102 s ON -> 4 s OFF -> 11 s ON -> 4 s OFF),
+        // while band C has noisy daytime broadband chatter (low prominence ~2-3 dB)
+        val samples = ArrayList<SessionAnalyzer.Sample>()
+        val rng = java.util.Random(42)
+        for (sec in 0 until 800) {
+            val phase = sec % 121
+            val bOn = sec < 726 && (phase < 102 || phase in 106..116)
+            val bDb = if (bOn) -81.5 else -96.5
+            val bProm = if (bOn) 24.0 else 3.0
+            // Random broadband bursts on C (1..4s spikes with high dB but low prominence!)
+            val cBurst = (sec % 17 in 0..2) || (sec % 29 in 0..1)
+            val cDb = if (cBurst) -87.0 + rng.nextDouble() * 3.0 else -102.0
+            val cProm = 2.0 + rng.nextDouble() * 2.5
+            samples.add(
+                SessionAnalyzer.Sample(
+                    t = 1_797_000_000L + sec,
+                    lv = mapOf("A" to -84.0, "B" to bDb, "C" to cDb),
+                    ref = -77.0,
+                    domHz = if (bOn) 100.0 else 49.0,
+                    prom = mapOf("A" to 10.0, "B" to bProm, "C" to cProm),
+                ),
+            )
+        }
+        val an = SessionAnalyzer.analyze(samples, cfg)
+        val b = an.bands.first { it.id == "B" }
+        assertEquals("Should detect exactly 1 periodic reversal cycle on B", 1, b.periodicCycles.size)
+        val cy = b.periodicCycles.single()
+        assertEquals(6, cy.cycleCount)
+        assertEquals(121.0, cy.periodS, 0.5)
+        assertEquals("clocked", cy.regularity)
+        assertNotNull("Should detect reversal pulse inside pause", cy.reversalPulseS)
+        assertEquals(11.0, cy.reversalPulseS!!, 1.0)
+        assertTrue(an.summaryBullets.any { it.contains("ciclo periodico") && it.contains("inversione") })
+
+        // Band C (broadband daytime chatter with prom < 6 dB) must produce ZERO bogus pulse trains
+        val c = an.bands.first { it.id == "C" }
+        assertTrue("Broadband chatter must not create bogus pulse trains", c.pulseTrains.isEmpty())
+        assertTrue("Summary bullets must stay compact", an.summaryBullets.size <= 20)
+    }
 }

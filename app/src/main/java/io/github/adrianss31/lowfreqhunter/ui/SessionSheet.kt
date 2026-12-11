@@ -354,20 +354,29 @@ private fun SessionBody(b: SessionBundle, settings: AppSettings, live: Boolean) 
                 an.summaryBullets.forEach { bullet ->
                     Sans("• $bullet", size = 12.sp, color = Lfh.Paper, lineHeight = 17.sp)
                 }
-                // Collegamenti rapidi ai treni di impulsi rilevati
-                val trains = an.bands.flatMap { ba -> ba.pulseTrains.map { ba to it } }
-                if (trains.isNotEmpty()) {
+                // Collegamenti rapidi ai cicli periodici e treni di impulsi rilevati
+                val jumps = buildList {
+                    for (ba in an.bands) {
+                        for (cy in ba.periodicCycles) {
+                            add(Triple("ZOOM ${ba.label.uppercase()} · ${cy.cycleCount}× @ ${cy.periodS.toInt()}S", (cy.startT + cy.endT) / 2, 900L))
+                        }
+                        for (tr in ba.pulseTrains) {
+                            add(Triple("ZOOM ${ba.label.uppercase()} · ${tr.pulseCount}× @ ${tr.exactPeriodS}S", (tr.startT + tr.endT) / 2, 180L))
+                        }
+                    }
+                }
+                if (jumps.isNotEmpty()) {
                     Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        trains.take(2).forEach { (ba, tr) ->
+                        jumps.take(2).forEach { (lbl, targetT, spanS) ->
                             Box(
                                 Modifier
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(Lfh.Panel3)
-                                    .press(Hap.TICK) { jumpTo((tr.startT + tr.endT) / 2, 180L) }
+                                    .press(Hap.TICK) { jumpTo(targetT, spanS) }
                                     .padding(horizontal = 8.dp, vertical = 5.dp),
                             ) {
                                 Mono(
-                                    "ZOOM ${ba.label.uppercase()} · ${tr.pulseCount}× @ ${tr.exactPeriodS}S",
+                                    lbl,
                                     size = 9.sp, color = Lfh.Paper, weight = FontWeight.SemiBold, spacing = 0.06.em,
                                 )
                             }
@@ -427,7 +436,8 @@ private fun SessionBody(b: SessionBundle, settings: AppSettings, live: Boolean) 
                         Mono(
                             "${evs.size} eventi · ${fmtDur(tot)} attivo" +
                                 (evs.count { it.kind == EventKind.PULSE }.takeIf { it > 0 }?.let { " · $it ∿" } ?: "") +
-                                (ba?.let { " · fondo ${it.p10Db.toInt()} dB" } ?: ""),
+                                (ba?.let { " · fondo ${it.p10Db.toInt()} dB" } ?: "") +
+                                (ba?.promP95Db?.let { " · SNR +${it.toInt()}" } ?: ""),
                             size = 10.sp, spacing = 0.sp,
                         )
                     }

@@ -217,6 +217,18 @@ class LanServerTest {
 
             // Unknown clip returns 404
             assertEquals(404, server.serve(request("/api/session/s1/clip/missing.wav")).status.requestStatus)
+
+            // Boundary-grazing daytime session ending 2 s after 21:00 must be excluded from night dossier
+            db.dao().upsertSession(SessionEntity("day-graze", "Giorno", (w.from - 36000) * 1000, (w.from + 2) * 1000, w.from + 2, Json.encodeToString(EngineCfg()), 48000, 1.46, "MIC"))
+            val cleanNight = server.serve(request("/api/night/dossier.zip", mapOf("k" to "test-key", "date" to date.toString(), "raw" to "0", "audio" to "0")))
+            assertEquals(200, cleanNight.status.requestStatus)
+            val tmpClean = java.io.File(ctx.cacheDir, "verify-clean-night.zip")
+            cleanNight.data.use { inp -> tmpClean.outputStream().use { inp.copyTo(it) } }
+            java.util.zip.ZipFile(tmpClean).use { zf ->
+                assertNull("Boundary-grazing daytime session must not pollute night ZIP", zf.getEntry("sessioni/day-graze/analisi.json"))
+                assertNotNull(zf.getEntry("sessioni/s1/analisi.json"))
+            }
+            tmpClean.delete()
         } finally {
             wavFile.delete()
             db.close()

@@ -240,8 +240,17 @@ class NightData(private val ctx: Context, private val dao: LfhDao) {
             rows.sortedBy { it[6].toLong() }.forEach { append(it.joinToString(",",transform=::csv));append('\n') }
         }
     }
-    @Synchronized fun sessionIds(date: LocalDate, period: DashboardPeriod = DashboardPeriod.NIGHT): List<String> =
-        sessions(NightWindow.forDate(date, period = period)).map { it.id }
+    @Synchronized fun sessionIds(date: LocalDate, period: DashboardPeriod = DashboardPeriod.NIGHT): List<String> {
+        val w = NightWindow.forDate(date, period = period)
+        val all = sessions(w)
+        if (all.size <= 1) return all.map { it.id }
+        val meaningful = all.filter { s ->
+            val sStart = s.startedAt / 1000L
+            val sEnd = s.endedAt?.div(1000L) ?: maxOf(sStart + 1L, s.lastT)
+            min(w.to, sEnd) - max(w.from, sStart) >= 60L
+        }
+        return (if (meaningful.isNotEmpty()) meaningful else all).map { it.id }
+    }
 
     @Synchronized fun levels(date: LocalDate,from: Long,to: Long,cols: Int,period: DashboardPeriod = DashboardPeriod.NIGHT): LevelPayload {
         val w=NightWindow.forDate(date,period=period)

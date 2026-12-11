@@ -187,8 +187,8 @@ object LlmExporter {
         Pacchetto locale: nessun dato è stato inviato a un servizio AI dall'app.
         Ordine di lettura consigliato:
         1. `riepilogo.json`: mappa esatta delle bande (`bands_map`), parametri DSP (`dsp_spec`), contesto e `auto_analysis_summary`.
-        2. `sessioni/<id>/analisi.json`: analisi automatica pre-calcolata sui campioni 1 Hz (indipendente dalle soglie configurate):
-           - `bands`: quantili, bimodalità ON/OFF (`autoThresholdDb`), fasi continue (`steadyEpisodes`), treni di impulsi (`pulseTrains` con periodo da regressione sui centroidi energetici, jitter, duty cycle, e `crossBandDeltaDb` phase-folded su tutte le bande) e brevi interruzioni/inversioni (`glitches`).
+        2. `sessioni/<id>/analisi.json`: analisi automatica pre-calcolata sui campioni 1 Hz (indipendente dalle soglie configurate, filtrata per prominenza tonale):
+           - `bands`: quantili, prominenza tonale (`promP50Db`/`promP95Db`), bimodalità ON/OFF (`autoThresholdDb`), fasi continue (`steadyEpisodes` con `medianPromDb` e `medianDomHz`), cicli periodici lunghi con pause/inversioni (`periodicCycles`, es. 102 s ON / 4 s OFF / 10 s ON / 4 s OFF ogni 121 s), treni di impulsi brevi (`pulseTrains` con periodo da regressione sui centroidi energetici, jitter, duty cycle e `crossBandDeltaDb` phase-folded) e brevi interruzioni isolate (`glitches`).
            - `baselineShifts`: cambi permanenti di baseline su bande secondarie sincronizzati con la fine di un episodio (indizio di un secondo componente nella stessa macchina, es. ventola separata).
            - `dominantClusters`: cluster della frequenza dominante con flag `mainsHarmonicHz` (50/100/150/200 Hz) e `diffuse` (dispersione ampia = rumore di fondo, non motore tonale).
         3. `eventi.csv`, `annotazioni.csv`, `ricorrenze.csv`, `sessioni/<id>/andamento.csv`, `spettrogramma.csv` e (se incluso) `campioni.csv`.

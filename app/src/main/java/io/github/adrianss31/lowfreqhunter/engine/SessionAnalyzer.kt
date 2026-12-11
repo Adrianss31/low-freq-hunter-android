@@ -10,14 +10,18 @@ import kotlin.math.sqrt
 /**
  * Analisi automatica post-sessione sui campioni 1 Hz (indipendente dalle
  * soglie configurate dall'utente):
- *  - statistiche per banda e rilevamento bimodalità ON/OFF (soglia automatica),
- *  - segmentazione di fasi continue, brevi interruzioni/inversioni e treni di
- *    impulsi con regressione lineare sui centroidi energetici (periodo, jitter,
- *    duty cycle, profilo phase-folded cross-banda),
- *  - rilevamento di baseline shift sincronizzati su bande secondarie (es. una
- *    ventola che si spegne nello stesso istante in cui termina un ciclo),
- *  - clustering della frequenza dominante (distinzione tra armoniche agganciate
- *    alla rete 50 Hz e rumore di fondo diffuso),
+ *  - statistiche per banda (inclusa prominenza tonale p50/p95) e rilevamento
+ *    bimodalità ON/OFF (soglia automatica),
+ *  - segmentazione filtrata per prominenza tonale (quando disponibile) per
+ *    evitare falsi positivi da rumore diurno a larga banda,
+ *  - rilevamento di cicli periodici con pause/inversioni (es. 102 s ON ->
+ *    4 s OFF -> 10 s ON -> 4 s OFF ogni 121 s),
+ *  - estrazione di fasi continue, brevi interruzioni e treni di impulsi brevi
+ *    con regressione lineare sui centroidi energetici (periodo, jitter, duty
+ *    cycle, profilo phase-folded cross-banda),
+ *  - rilevamento di baseline shift sincronizzati su bande secondarie,
+ *  - clustering della frequenza dominante (armoniche di rete 50/100/150/200 Hz
+ *    vs scorrimento motore bipolare vs rumore di fondo diffuso),
  *  - rivalutazione retroattiva di soglia/prominenza per la UI di revisione.
  *
  * Kotlin puro: testabile su JVM.
@@ -42,6 +46,8 @@ object SessionAnalyzer {
         val durationS: Long,
         val medianDb: Double,
         val peakDb: Double,
+        val medianPromDb: Double? = null,
+        val medianDomHz: Double? = null,
     )
 
     @Serializable
@@ -61,8 +67,33 @@ object SessionAnalyzer {
         val regularity: String,
         val onMedianDb: Double,
         val offMedianDb: Double,
+        val onMedianPromDb: Double? = null,
         /** Differenza ON - OFF (dB) misurata in sincronia sugli impulsi per ogni banda. */
         val crossBandDeltaDb: Map<String, Double>,
+    )
+
+    /**
+     * Ciclo periodico costituito da lunghe fasi ON (>= 20 s) interrotte a
+     * intervalli regolari da brevi pause o sequenze di inversione
+     * (es. 102 s ON -> 4 s OFF -> 10 s ON -> 4 s OFF, periodo 121 s).
+     */
+    @Serializable
+    data class PeriodicCycle(
+        val startUtc: String,
+        val endUtc: String,
+        val startT: Long,
+        val endT: Long,
+        val spanS: Long,
+        val cycleCount: Int,
+        val periodS: Double,
+        val periodJitterS: Double,
+        val medianLongOnS: Double,
+        val medianPauseS: Double,
+        val reversalPulseS: Double? = null,
+        val regularity: String,
+        val onMedianDb: Double,
+        val offMedianDb: Double,
+        val onMedianPromDb: Double? = null,
     )
 
     @Serializable
@@ -90,12 +121,15 @@ object SessionAnalyzer {
         val p99Db: Double,
         val maxDb: Double,
         val dynamicRangeDb: Double,
+        val promP50Db: Double? = null,
+        val promP95Db: Double? = null,
         val bimodal: Boolean,
         val offMedianDb: Double? = null,
         val onMedianDb: Double? = null,
         val separationDb: Double? = null,
         val autoThresholdDb: Double? = null,
         val steadyEpisodes: List<SteadyEpisode> = emptyList(),
+        val periodicCycles: List<PeriodicCycle> = emptyList(),
         val pulseTrains: List<PulseTrain> = emptyList(),
         val glitches: List<Glitch> = emptyList(),
     )
@@ -135,6 +169,14 @@ object SessionAnalyzer {
         val dominantClusters: List<FreqCluster>,
         val summaryBullets: List<String>,
     )
+
+    private const val MIN_TONAL_PROM_DB = 6.0
+    private const val MAX_STEADY_PER_BAND = 24
+    private const val MAX_CYCLES_PER_BAND = 8
+    private const val MAX_TRAINS_PER_BAND = 12
+    private const val MAX_GLITCHES_PER_BAND = 16
+    private const val MAX_SHIFTS = 12
+    private const val MAX_SUMMARY_BULLETS = 20
 
     private fun iso(t: Long) = Instant.ofEpochSecond(t).toString()
     private fun r1(v: Double) = (v * 10.0).roundToInt() / 10.0
@@ -202,12 +244,11 @@ object SessionAnalyzer {
         val offMed = median(lowList)
         val onMed = median(highList)
         val sep = onMed - offMed
-        // Verifica che la separazione sia netta rispetto alla dispersione dei due cluster
         val lowArr = lowList.toDoubleArray().also { it.sort() }
         val highArr = highList.toDoubleArray().also { it.sort() }
         val lowIqr = quantileSorted(lowArr, 0.75) - quantileSorted(lowArr, 0.25)
         val highIqr = quantileSorted(highArr, 0.75) - quantileSorted(highArr, 0.25)
-        if (sep < 6.0 || sep < 2.2 * (lowIqr + highIqr)) return null
+        if (sep < 6.0 || sep < 1.6 * (lowIqr + highIqr)) return null
         return Triple(offMed, onMed, (offMed + onMed) / 2.0)
     }
 
@@ -232,7 +273,11 @@ object SessionAnalyzer {
 
         for (b in bands) {
             val vals = ArrayList<Double>(samples.size)
-            for (s in samples) s.lv[b.id]?.takeIf { it.isFinite() }?.let { vals.add(it) }
+            val proms = ArrayList<Double>(samples.size)
+            for (s in samples) {
+                s.lv[b.id]?.takeIf { it.isFinite() }?.let { vals.add(it) }
+                s.prom[b.id]?.takeIf { it.isFinite() }?.let { proms.add(it) }
+            }
             if (vals.isEmpty()) continue
             val sorted = vals.toDoubleArray().also { it.sort() }
             val p10 = quantileSorted(sorted, 0.10)
@@ -242,27 +287,42 @@ object SessionAnalyzer {
             val p99 = quantileSorted(sorted, 0.99)
             val maxV = sorted.last()
             val dyn = p95 - p10
-            val bi = detectBimodal(sorted)
 
-            // Soglia di segmentazione automatica: bimodale se trovata, altrimenti p10 + 7 dB se c'è segnale netto
+            val hasProm = proms.size >= maxOf(10, vals.size / 3)
+            val promSorted = if (hasProm) proms.toDoubleArray().also { it.sort() } else DoubleArray(0)
+            val promP50 = if (hasProm) quantileSorted(promSorted, 0.50) else null
+            val promP95 = if (hasProm) quantileSorted(promSorted, 0.95) else null
+
+            // Se abbiamo la prominenza e la banda non è mai tonale (p95 < 6 dB), non è un tono
+            val tonalBand = !hasProm || (promP95 != null && promP95 >= MIN_TONAL_PROM_DB)
+            val bi = if (tonalBand) detectBimodal(sorted) else null
+
+            // Soglia di segmentazione automatica: bimodale se trovata, altrimenti p10 + >=6 dB se banda tonale con dinamica netta
             val segThr: Double? = when {
+                !tonalBand -> null
                 bi != null -> bi.third
                 p99 - p10 >= 9.0 -> p10 + maxOf(6.0, (p99 - p10) * 0.45)
                 else -> null
             }
 
             val steady = ArrayList<SteadyEpisode>()
+            val cycles = ArrayList<PeriodicCycle>()
             val trains = ArrayList<PulseTrain>()
             val glitches = ArrayList<Glitch>()
 
             if (segThr != null) {
-                val segs = segmentByThreshold(samples, b.id, segThr)
-                extractEpisodesAndTrains(samples, b, bands, segs, bi?.first ?: p10, steady, trains, glitches)
+                val segs = segmentByThreshold(samples, b.id, segThr, usePromGate = hasProm)
+                extractPatterns(samples, b, bands, segs, bi?.first ?: p10, hasProm, steady, cycles, trains, glitches)
                 for (st in steady) {
                     if (st.durationS >= 60) transitionCandidates.add(Triple(b.id, b.label, st.endT))
                 }
+                for (cy in cycles) {
+                    transitionCandidates.add(Triple(b.id, b.label, cy.endT))
+                }
                 for (tr in trains) {
-                    transitionCandidates.add(Triple(b.id, b.label, tr.endT))
+                    if (tr.regularity != "irregular" || tr.pulseCount >= 6) {
+                        transitionCandidates.add(Triple(b.id, b.label, tr.endT))
+                    }
                 }
             }
 
@@ -281,19 +341,27 @@ object SessionAnalyzer {
                     p99Db = r2(p99),
                     maxDb = r2(maxV),
                     dynamicRangeDb = r2(dyn),
+                    promP50Db = promP50?.let(::r1),
+                    promP95Db = promP95?.let(::r1),
                     bimodal = bi != null,
                     offMedianDb = bi?.first?.let(::r2),
                     onMedianDb = bi?.second?.let(::r2),
                     separationDb = bi?.let { r2(it.second - it.first) },
                     autoThresholdDb = bi?.third?.let(::r2),
-                    steadyEpisodes = steady,
-                    pulseTrains = trains,
-                    glitches = glitches,
+                    steadyEpisodes = steady.sortedByDescending { it.durationS }.take(MAX_STEADY_PER_BAND).sortedBy { it.startT },
+                    periodicCycles = cycles.sortedByDescending { it.cycleCount }.take(MAX_CYCLES_PER_BAND).sortedBy { it.startT },
+                    pulseTrains = trains.sortedWith(
+                        compareBy<PulseTrain> { regRank(it.regularity) }.thenByDescending { it.pulseCount },
+                    ).take(MAX_TRAINS_PER_BAND).sortedBy { it.startT },
+                    glitches = glitches.take(MAX_GLITCHES_PER_BAND),
                 ),
             )
         }
 
         val shifts = detectBaselineShifts(samples, bands, bandResults, transitionCandidates)
+            .sortedByDescending { abs(it.deltaDb) }
+            .take(MAX_SHIFTS)
+            .sortedBy { it.transitionT }
         val clusters = clusterDominantHz(samples)
         val bullets = buildSummary(bandResults, shifts, clusters)
 
@@ -307,60 +375,96 @@ object SessionAnalyzer {
         )
     }
 
-    private fun segmentByThreshold(samples: List<Sample>, bandId: String, thr: Double): List<Seg> {
+    private fun regRank(reg: String): Int = when (reg) {
+        "clocked" -> 0
+        "quasi_periodic" -> 1
+        else -> 2
+    }
+
+    /**
+     * Segmenta i campioni in ON/OFF con isteresi leggera (1.5 dB) e, quando
+     * disponibile, gate di prominenza tonale (MIN_TONAL_PROM_DB per entrare,
+     * isteresi -2 dB per restare ON) così il traffico/rumore diurno broadband
+     * non genera falsi segmenti ON.
+     */
+    private fun segmentByThreshold(
+        samples: List<Sample>,
+        bandId: String,
+        thr: Double,
+        usePromGate: Boolean,
+    ): List<Seg> {
         val out = ArrayList<Seg>()
         var curOn: Boolean? = null
         var startIdx = 0
+        var prevIdx = -1
         for (i in samples.indices) {
             val v = samples[i].lv[bandId] ?: continue
-            val on = v >= thr
-            // Se c'è un gap > 5 s chiudi il segmento precedente
-            val gap = i > 0 && samples[i].t - samples[i - 1].t > 5
+            val pr = samples[i].prom[bandId]
+            val gap = prevIdx >= 0 && samples[i].t - samples[prevIdx].t > 5
+            val on = if (curOn == true && !gap) {
+                v >= thr - 1.5 && (!usePromGate || pr == null || pr >= MIN_TONAL_PROM_DB - 2.0)
+            } else {
+                v >= thr && (!usePromGate || pr == null || pr >= MIN_TONAL_PROM_DB)
+            }
             if (curOn == null) {
                 curOn = on
                 startIdx = i
             } else if (on != curOn || gap) {
-                out.add(Seg(curOn, startIdx, i - 1, samples[startIdx].t, samples[i - 1].t))
+                out.add(Seg(curOn, startIdx, prevIdx, samples[startIdx].t, samples[prevIdx].t))
                 curOn = on
                 startIdx = i
             }
+            prevIdx = i
         }
-        if (curOn != null && startIdx < samples.size) {
-            out.add(Seg(curOn, startIdx, samples.size - 1, samples[startIdx].t, samples.last().t))
+        if (curOn != null && prevIdx >= startIdx) {
+            out.add(Seg(curOn, startIdx, prevIdx, samples[startIdx].t, samples[prevIdx].t))
         }
         return out
     }
 
-    private fun extractEpisodesAndTrains(
+    private fun extractPatterns(
         samples: List<Sample>,
         band: BandCfg,
         allBands: List<BandCfg>,
         segs: List<Seg>,
         floorDb: Double,
+        hasProm: Boolean,
         steadyOut: MutableList<SteadyEpisode>,
+        cyclesOut: MutableList<PeriodicCycle>,
         trainsOut: MutableList<PulseTrain>,
         glitchesOut: MutableList<Glitch>,
     ) {
-        // 1. Individua treni di impulsi brevi (ON <= 12 s, separati da OFF <= 90 s, >= 3 impulsi)
-        val usedAsPulse = BooleanArray(segs.size)
+        val claimed = BooleanArray(segs.size)
+
+        // 1. Cicli periodici di fasi lunghe ON (>= 20 s) con brevi pause o inversioni
+        //    (es. 102 s ON -> 4 s OFF -> 10 s ON -> 4 s OFF, oppure 102 s ON -> 19 s OFF)
+        detectPeriodicCycles(samples, band, segs, hasProm, claimed, cyclesOut)
+
+        // 2. Treni di impulsi brevi (ON 1..12 s, separati da OFF 2..90 s, >= 3 impulsi)
         var i = 0
         while (i < segs.size) {
             val s = segs[i]
-            if (s.isOn && s.durationS in 1..12) {
+            if (!claimed[i] && s.isOn && s.durationS in 1..12) {
                 val chain = ArrayList<Int>()
                 chain.add(i)
                 var j = i
                 while (j + 2 < segs.size) {
                     val offSeg = segs[j + 1]
                     val nextOn = segs[j + 2]
-                    if (!offSeg.isOn && offSeg.durationS in 2..90 && nextOn.isOn && nextOn.durationS in 1..12) {
+                    if (!claimed[j + 1] && !claimed[j + 2] &&
+                        !offSeg.isOn && offSeg.durationS in 2..90 &&
+                        nextOn.isOn && nextOn.durationS in 1..12
+                    ) {
                         chain.add(j + 2)
                         j += 2
                     } else break
                 }
                 if (chain.size >= 3) {
-                    for (idx in chain) usedAsPulse[idx] = true
-                    buildPulseTrain(samples, band, allBands, segs, chain, floorDb)?.let { trainsOut.add(it) }
+                    val tr = buildPulseTrain(samples, band, allBands, segs, chain, floorDb, hasProm)
+                    if (tr != null) {
+                        for (idx in chain) claimed[idx] = true
+                        trainsOut.add(tr)
+                    }
                     i = j + 1
                     continue
                 }
@@ -368,24 +472,22 @@ object SessionAnalyzer {
             i++
         }
 
-        // 2. Individua brevi interruzioni/inversioni tra due fasi continue (es. 3s OFF -> 4s ON -> 3s OFF)
+        // 3. Brevi interruzioni/inversioni isolate tra due fasi continue non parte di un PeriodicCycle
         for (k in segs.indices) {
-            if (usedAsPulse[k]) continue
+            if (claimed[k]) continue
             val s = segs[k]
-            if (!s.isOn && s.durationS in 1..12) {
-                // Caso A: ON lunga -> breve OFF -> ON lunga
-                val prevLong = k > 0 && segs[k - 1].isOn && segs[k - 1].durationS >= 30
-                val nextLong = k + 1 < segs.size && segs[k + 1].isOn && segs[k + 1].durationS >= 30
+            if (!s.isOn && s.durationS in 2..12) {
+                val prevLong = k > 0 && !claimed[k - 1] && segs[k - 1].isOn && segs[k - 1].durationS >= 30
+                val nextLong = k + 1 < segs.size && !claimed[k + 1] && segs[k + 1].isOn && segs[k + 1].durationS >= 30
                 if (prevLong && nextLong) {
                     glitchesOut.add(
                         Glitch(iso(s.startT), iso(s.endT), s.startT, s.endT, s.durationS, "Breve pausa di ${s.durationS} s in fase continua"),
                     )
                 }
-                // Caso B: ON lunga -> breve OFF -> breve ON -> breve OFF -> ON lunga (firma inversione)
                 if (prevLong && k + 3 < segs.size &&
-                    segs[k + 1].isOn && segs[k + 1].durationS in 1..12 && !usedAsPulse[k + 1] &&
-                    !segs[k + 2].isOn && segs[k + 2].durationS in 1..12 &&
-                    segs[k + 3].isOn && segs[k + 3].durationS >= 30
+                    !claimed[k + 1] && segs[k + 1].isOn && segs[k + 1].durationS in 1..15 &&
+                    !claimed[k + 2] && !segs[k + 2].isOn && segs[k + 2].durationS in 2..12 &&
+                    !claimed[k + 3] && segs[k + 3].isOn && segs[k + 3].durationS >= 30
                 ) {
                     val gStart = s.startT
                     val gEnd = segs[k + 2].endT
@@ -395,28 +497,219 @@ object SessionAnalyzer {
                             "Interruzione/inversione: ${s.durationS}s OFF → ${segs[k + 1].durationS}s ON → ${segs[k + 2].durationS}s OFF",
                         ),
                     )
-                    usedAsPulse[k + 1] = true
+                    claimed[k + 1] = true
                 }
             }
         }
 
-        // 3. Fasi continue (>= 15 s)
-        for (k in segs.indices) {
+        // 4. Fasi continue (>= 15 s), fondendo micro-buchi <= 2 s dovuti a rumore istantaneo
+        var k = 0
+        while (k < segs.size) {
             val s = segs[k]
-            if (!s.isOn || usedAsPulse[k] || s.durationS < 15) continue
-            val vs = (s.startIdx..s.endIdx).mapNotNull { samples[it].lv[band.id] }
-            if (vs.isEmpty()) continue
-            steadyOut.add(
-                SteadyEpisode(
-                    startUtc = iso(s.startT),
-                    endUtc = iso(s.endT),
-                    startT = s.startT,
-                    endT = s.endT,
-                    durationS = s.durationS,
-                    medianDb = r2(median(vs)),
-                    peakDb = r2(vs.max()),
-                ),
-            )
+            if (!s.isOn || claimed[k]) {
+                k++
+                continue
+            }
+            var endIdx = s.endIdx
+            var endT = s.endT
+            var m = k
+            while (m + 2 < segs.size &&
+                !claimed[m + 1] && !claimed[m + 2] &&
+                !segs[m + 1].isOn && segs[m + 1].durationS <= 2 &&
+                segs[m + 2].isOn &&
+                segs[m + 2].startT - segs[m].endT <= 4
+            ) {
+                endIdx = segs[m + 2].endIdx
+                endT = segs[m + 2].endT
+                m += 2
+            }
+            val dur = endT - s.startT + 1
+            if (dur >= 15) {
+                val vs = ArrayList<Double>()
+                val prs = ArrayList<Double>()
+                val doms = ArrayList<Double>()
+                for (idx in s.startIdx..endIdx) {
+                    samples[idx].lv[band.id]?.let { vs.add(it) }
+                    samples[idx].prom[band.id]?.let { prs.add(it) }
+                    val d = samples[idx].domHz
+                    if (d.isFinite() && d > 0.0) doms.add(d)
+                }
+                if (vs.isNotEmpty()) {
+                    val medProm = if (prs.isNotEmpty()) median(prs) else null
+                    // Scarta micro-episodi broadband diurni (< 60 s con prominenza bassa)
+                    if (!hasProm || medProm == null || medProm >= MIN_TONAL_PROM_DB || dur >= 120) {
+                        steadyOut.add(
+                            SteadyEpisode(
+                                startUtc = iso(s.startT),
+                                endUtc = iso(endT),
+                                startT = s.startT,
+                                endT = endT,
+                                durationS = dur,
+                                medianDb = r2(median(vs)),
+                                peakDb = r2(vs.max()),
+                                medianPromDb = medProm?.let(::r1),
+                                medianDomHz = if (doms.isNotEmpty()) r1(median(doms)) else null,
+                            ),
+                        )
+                    }
+                }
+            }
+            k = m + 1
+        }
+    }
+
+    /**
+     * Rileva sequenze di >= 3 fasi ON lunghe (>= 20 s) intervallate da brevi
+     * pause (2..40 s) o inversioni (OFF 2..15 s -> ON 2..20 s -> OFF 2..15 s)
+     * con periodo regolare.
+     */
+    private fun detectPeriodicCycles(
+        samples: List<Sample>,
+        band: BandCfg,
+        segs: List<Seg>,
+        hasProm: Boolean,
+        claimed: BooleanArray,
+        cyclesOut: MutableList<PeriodicCycle>,
+    ) {
+        data class Step(val nextLongIdx: Int, val pauseS: Long, val revPulseS: Long?, val consumed: List<Int>)
+
+        fun matchBridge(longIdx: Int): Step? {
+            // Caso 1: long ON -> OFF (2..40 s) -> long ON
+            if (longIdx + 2 < segs.size &&
+                !segs[longIdx + 1].isOn && segs[longIdx + 1].durationS in 2..40 &&
+                segs[longIdx + 2].isOn && segs[longIdx + 2].durationS >= 20 &&
+                segs[longIdx + 2].startT - segs[longIdx].endT <= 45
+            ) {
+                return Step(longIdx + 2, segs[longIdx + 1].durationS, null, listOf(longIdx + 1))
+            }
+            // Caso 2: long ON -> OFF (2..15 s) -> breve ON (2..20 s) -> OFF (2..15 s) -> long ON
+            if (longIdx + 4 < segs.size &&
+                !segs[longIdx + 1].isOn && segs[longIdx + 1].durationS in 2..15 &&
+                segs[longIdx + 2].isOn && segs[longIdx + 2].durationS in 2..20 &&
+                !segs[longIdx + 3].isOn && segs[longIdx + 3].durationS in 2..15 &&
+                segs[longIdx + 4].isOn && segs[longIdx + 4].durationS >= 20
+            ) {
+                val totalPause = segs[longIdx + 3].endT - segs[longIdx + 1].startT + 1
+                if (totalPause <= 45) {
+                    return Step(
+                        nextLongIdx = longIdx + 4,
+                        pauseS = totalPause,
+                        revPulseS = segs[longIdx + 2].durationS,
+                        consumed = listOf(longIdx + 1, longIdx + 2, longIdx + 3),
+                    )
+                }
+            }
+            return null
+        }
+
+        var i = 0
+        while (i < segs.size) {
+            if (claimed[i] || !segs[i].isOn || segs[i].durationS < 20) {
+                i++
+                continue
+            }
+            val longIdxs = ArrayList<Int>().apply { add(i) }
+            val pauseDurs = ArrayList<Double>()
+            val revDurs = ArrayList<Double>()
+            val bridgeIdxs = ArrayList<Int>()
+            var cur = i
+            while (true) {
+                val st = matchBridge(cur) ?: break
+                if (claimed[st.nextLongIdx] || st.consumed.any { claimed[it] }) break
+                val prevT = segs[cur].startT
+                val nextT = segs[st.nextLongIdx].startT
+                val stepPeriod = (nextT - prevT).toDouble()
+                // Verifica coerenza approssimativa col primo periodo (entro ±25%)
+                if (longIdxs.size >= 2) {
+                    val firstP = (segs[longIdxs[1]].startT - segs[longIdxs[0]].startT).toDouble()
+                    if (abs(stepPeriod - firstP) > maxOf(12.0, firstP * 0.25)) break
+                }
+                longIdxs.add(st.nextLongIdx)
+                pauseDurs.add(st.pauseS.toDouble())
+                st.revPulseS?.let { revDurs.add(it.toDouble()) }
+                bridgeIdxs.addAll(st.consumed)
+                cur = st.nextLongIdx
+            }
+
+            if (longIdxs.size >= 3) {
+                val n = longIdxs.size
+                val starts = DoubleArray(n) { segs[longIdxs[it]].startT.toDouble() }
+                val meanK = (n - 1) / 2.0
+                val meanS = starts.average()
+                var sxx = 0.0
+                var sxy = 0.0
+                for (k in 0 until n) {
+                    val dk = k - meanK
+                    sxx += dk * dk
+                    sxy += dk * (starts[k] - meanS)
+                }
+                val period = if (sxx > 0.0) sxy / sxx else 0.0
+                val intercept = meanS - period * meanK
+                var resSq = 0.0
+                for (k in 0 until n) {
+                    val r = starts[k] - (period * k + intercept)
+                    resSq += r * r
+                }
+                val jitter = sqrt(resSq / n)
+
+                if (period >= 30.0 && jitter <= maxOf(4.0, period * 0.08)) {
+                    val onVals = ArrayList<Double>()
+                    val onProms = ArrayList<Double>()
+                    val offVals = ArrayList<Double>()
+                    for (idx in longIdxs) {
+                        val sg = segs[idx]
+                        for (k in sg.startIdx..sg.endIdx) {
+                            samples[k].lv[band.id]?.let { onVals.add(it) }
+                            samples[k].prom[band.id]?.let { onProms.add(it) }
+                        }
+                    }
+                    for (idx in bridgeIdxs) {
+                        val sg = segs[idx]
+                        if (!sg.isOn) {
+                            for (k in sg.startIdx..sg.endIdx) {
+                                samples[k].lv[band.id]?.let { offVals.add(it) }
+                            }
+                        }
+                    }
+                    val medOn = median(onVals)
+                    val medOff = if (offVals.isNotEmpty()) median(offVals) else Double.NaN
+                    val medProm = if (onProms.isNotEmpty()) median(onProms) else null
+                    val tonalOk = !hasProm || medProm == null || medProm >= MIN_TONAL_PROM_DB
+                    if (tonalOk && medOn.isFinite() && (!medOff.isFinite() || medOn - medOff >= 4.0)) {
+                        for (idx in longIdxs) claimed[idx] = true
+                        for (idx in bridgeIdxs) claimed[idx] = true
+                        val reg = when {
+                            jitter < 1.0 -> "clocked"
+                            jitter < 3.0 -> "quasi_periodic"
+                            else -> "irregular"
+                        }
+                        val firstSeg = segs[longIdxs.first()]
+                        val lastSeg = segs[longIdxs.last()]
+                        cyclesOut.add(
+                            PeriodicCycle(
+                                startUtc = iso(firstSeg.startT),
+                                endUtc = iso(lastSeg.endT),
+                                startT = firstSeg.startT,
+                                endT = lastSeg.endT,
+                                spanS = lastSeg.endT - firstSeg.startT + 1,
+                                cycleCount = n,
+                                periodS = r2(period),
+                                periodJitterS = r2(jitter),
+                                medianLongOnS = r1(median(longIdxs.map { segs[it].durationS.toDouble() })),
+                                medianPauseS = r1(median(pauseDurs)),
+                                reversalPulseS = if (revDurs.size >= maxOf(1, pauseDurs.size / 2)) r1(median(revDurs)) else null,
+                                regularity = reg,
+                                onMedianDb = r2(medOn),
+                                offMedianDb = if (medOff.isFinite()) r2(medOff) else r2(medOn),
+                                onMedianPromDb = medProm?.let(::r1),
+                            ),
+                        )
+                        i = cur + 1
+                        continue
+                    }
+                }
+            }
+            i++
         }
     }
 
@@ -427,14 +720,15 @@ object SessionAnalyzer {
         segs: List<Seg>,
         chain: List<Int>,
         floorDb: Double,
+        hasProm: Boolean,
     ): PulseTrain? {
         if (chain.size < 3) return null
-        // Centroidi energetici lineari di ciascun impulso per precisione sub-secondo
         val centroids = DoubleArray(chain.size)
         val onDurs = ArrayList<Double>(chain.size)
         val offDurs = ArrayList<Double>(chain.size)
         val onVals = HashMap<String, ArrayList<Double>>()
         val offVals = HashMap<String, ArrayList<Double>>()
+        val onProms = ArrayList<Double>()
 
         for ((ci, segIdx) in chain.withIndex()) {
             val seg = segs[segIdx]
@@ -442,14 +736,12 @@ object SessionAnalyzer {
             if (ci + 1 < chain.size) {
                 val offSeg = segs[segIdx + 1]
                 offDurs.add(offSeg.durationS.toDouble())
-                // Campioni OFF centrali (escludendo i 2 s di transizione ai bordi)
                 val oStart = minOf(offSeg.endIdx, offSeg.startIdx + 2)
                 val oEnd = maxOf(oStart, offSeg.endIdx - 1)
                 for (k in oStart..oEnd) {
                     for (ab in allBands) samples[k].lv[ab.id]?.let { offVals.getOrPut(ab.id) { ArrayList() }.add(it) }
                 }
             }
-            // Centroide energetico sulla finestra [startIdx - 1 .. endIdx + 1]
             val wLo = maxOf(0, seg.startIdx - 1)
             val wHi = minOf(samples.size - 1, seg.endIdx + 1)
             var num = 0.0
@@ -462,15 +754,14 @@ object SessionAnalyzer {
             }
             centroids[ci] = if (den > 1e-9) num / den else 0.5 * (seg.startT + seg.endT)
 
-            // Campioni ON (parte piena dell'impulso)
             val iStart = if (seg.endIdx - seg.startIdx >= 2) seg.startIdx + 1 else seg.startIdx
             val iEnd = if (seg.endIdx - seg.startIdx >= 3) seg.endIdx - 1 else seg.endIdx
             for (k in iStart..iEnd) {
                 for (ab in allBands) samples[k].lv[ab.id]?.let { onVals.getOrPut(ab.id) { ArrayList() }.add(it) }
+                samples[k].prom[band.id]?.let { onProms.add(it) }
             }
         }
 
-        // Regressione lineare centroids[k] ≈ slope * k + intercept
         val n = centroids.size
         val meanK = (n - 1) / 2.0
         val meanC = centroids.average()
@@ -499,6 +790,19 @@ object SessionAnalyzer {
             else -> "irregular"
         }
 
+        val onMed = median(onVals[band.id].orEmpty())
+        val offMed = median(offVals[band.id].orEmpty())
+        val delta = if (onMed.isFinite() && offMed.isFinite()) onMed - offMed else 0.0
+        val medProm = if (onProms.isNotEmpty()) median(onProms) else null
+
+        // Scarta falsi treni dovuti a rumore diurno broadband o 3 picchi casuali di 1-2 s (solo 1 grado di libertà)
+        if (hasProm && medProm != null && medProm < MIN_TONAL_PROM_DB) return null
+        if (delta < 4.5) return null
+        if (n < 4 && (reg != "clocked" || medOn < 2.0 || delta < 7.0)) return null
+        if (reg == "irregular") {
+            if (n < 5 || jitter > period * 0.25 || delta < 6.0) return null
+        }
+
         val cross = LinkedHashMap<String, Double>()
         for (ab in allBands) {
             val onL = onVals[ab.id]
@@ -523,15 +827,16 @@ object SessionAnalyzer {
             medianOffS = r1(medOff),
             dutyCyclePct = r1(duty),
             regularity = reg,
-            onMedianDb = r2(median(onVals[band.id].orEmpty())),
-            offMedianDb = r2(median(offVals[band.id].orEmpty())),
+            onMedianDb = r2(onMed),
+            offMedianDb = r2(offMed),
+            onMedianPromDb = medProm?.let(::r1),
             crossBandDeltaDb = cross,
         )
     }
 
     /**
      * Cerca shift permanenti della mediana su bande secondarie in coincidenza
-     * della chiusura di un episodio/treno di impulsi su un'altra banda.
+     * della chiusura di un episodio/ciclo/treno su un'altra banda.
      */
     private fun detectBaselineShifts(
         samples: List<Sample>,
@@ -546,7 +851,6 @@ object SessionAnalyzer {
 
         for ((trigId, trigLabel, endT) in transitions) {
             val trigThr = byId[trigId]?.autoThresholdDb ?: byId[trigId]?.p90Db ?: continue
-            // Finestra 3..10 min prima (solo campioni dove la banda trigger è OFF, oppure tutto se continua) vs 3..10 min dopo
             val beforeAll = ArrayList<Sample>()
             val beforeOff = ArrayList<Sample>()
             val after = ArrayList<Sample>()
@@ -565,7 +869,7 @@ object SessionAnalyzer {
 
             for (other in bands) {
                 if (other.id == trigId) continue
-                val key = other.id to (endT / 60)
+                val key = other.id to (endT / 120)
                 if (!seen.add(key)) continue
                 val bVals = before.mapNotNull { it.lv[other.id] }.toDoubleArray().also { it.sort() }
                 val aVals = after.mapNotNull { it.lv[other.id] }.toDoubleArray().also { it.sort() }
@@ -599,12 +903,6 @@ object SessionAnalyzer {
     private fun clusterDominantHz(samples: List<Sample>): List<FreqCluster> {
         val hz = samples.map { it.domHz }.filter { it.isFinite() && it > 0.0 }
         if (hz.isEmpty()) return emptyList()
-        // Istogramma a passi di 1 Hz per trovare i picchi locali, poi assegna entro ±2.5 Hz
-        val counts = HashMap<Int, Int>()
-        for (f in hz) {
-            val k = f.roundToInt()
-            counts[k] = (counts[k] ?: 0) + 1
-        }
         val remaining = hz.toMutableList()
         val clusters = ArrayList<FreqCluster>()
         val total = hz.size.toDouble()
@@ -648,32 +946,63 @@ object SessionAnalyzer {
         clusters: List<FreqCluster>,
     ): List<String> {
         val out = ArrayList<String>()
+        // 1. Segnali ON/OFF netti, cicli periodici e grandi episodi continui (>= 30 min)
         for (b in bands) {
             if (b.bimodal && b.offMedianDb != null && b.onMedianDb != null) {
-                out.add("${b.label}: segnale ON/OFF netto (${b.offMedianDb} → ${b.onMedianDb} dBFS, Δ +${b.separationDb} dB)")
+                val promTxt = b.promP95Db?.let { " · SNR p95 +${it} dB" } ?: ""
+                out.add("${b.label}: segnale ON/OFF netto (${b.offMedianDb} → ${b.onMedianDb} dBFS, Δ +${b.separationDb} dB$promTxt)")
             }
-            for (tr in b.pulseTrains) {
-                val regTxt = when (tr.regularity) {
+            for (cy in b.periodicCycles.take(2)) {
+                val regTxt = when (cy.regularity) {
                     "clocked" -> "quarzato"
                     "quasi_periodic" -> "quasi periodico"
                     else -> "irregolare"
                 }
+                val revTxt = cy.reversalPulseS?.let { " con inversione ${it} s" } ?: ""
                 out.add(
-                    "${b.label}: treno di ${tr.pulseCount} impulsi ($regTxt · periodo ${tr.exactPeriodS} s ±${tr.periodJitterS} s · ON ${tr.medianOnS} s, duty ${tr.dutyCyclePct}%)",
+                    "${b.label}: ciclo periodico di ${cy.cycleCount} ripetizioni ($regTxt · periodo ${cy.periodS} s ±${cy.periodJitterS} s · ON ${cy.medianLongOnS} s, pausa ${cy.medianPauseS} s$revTxt)",
                 )
             }
-            for (g in b.glitches.take(2)) {
-                out.add("${b.label}: ${g.description}")
+            val longSteady = b.steadyEpisodes.filter { it.durationS >= 1800 }
+            if (longSteady.isNotEmpty()) {
+                val totMin = longSteady.sumOf { it.durationS } / 60
+                val promTxt = longSteady.mapNotNull { it.medianPromDb }.takeIf { it.isNotEmpty() }?.let { " · SNR +${r1(median(it))} dB" } ?: ""
+                out.add("${b.label}: ${longSteady.size} ${if (longSteady.size == 1) "fase continua" else "fasi continue"} >= 30 min (totale ${totMin} min$promTxt)")
             }
         }
+        // 2. Treni di impulsi brevi (priorità a quelli più lunghi e regolari)
+        val topTrains = bands.flatMap { b -> b.pulseTrains.map { b to it } }
+            .sortedWith(compareBy<Pair<BandAnalysis, PulseTrain>> { regRank(it.second.regularity) }.thenByDescending { it.second.pulseCount })
+            .take(5)
+        for ((b, tr) in topTrains) {
+            val regTxt = when (tr.regularity) {
+                "clocked" -> "quarzato"
+                "quasi_periodic" -> "quasi periodico"
+                else -> "irregolare"
+            }
+            out.add(
+                "${b.label}: treno di ${tr.pulseCount} impulsi ($regTxt · periodo ${tr.exactPeriodS} s ±${tr.periodJitterS} s · ON ${tr.medianOnS} s, duty ${tr.dutyCyclePct}%)",
+            )
+        }
+        // 3. Shift sincronizzati cross-banda e toni dominanti stretti
         for (sh in shifts.take(3)) {
             val dir = if (sh.deltaDb < 0) "cala" else "sale"
             out.add("${sh.bandLabel}: baseline $dir di ${sh.deltaDb} dB in sincrono con fine ${sh.triggerBandLabel}")
         }
-        clusters.firstOrNull { it.mainsHarmonicHz != null }?.let { c ->
-            out.add("Tono agganciato a rete ${c.mainsHarmonicHz} Hz (${c.meanHz} ±${c.stdHz} Hz · ${c.pct}% campioni)")
+        for (c in clusters.filter { !it.diffuse }.take(2)) {
+            if (c.mainsHarmonicHz != null) {
+                out.add("Tono agganciato a rete ${c.mainsHarmonicHz} Hz (${c.meanHz} ±${c.stdHz} Hz · ${c.pct}% campioni)")
+            } else {
+                out.add("Tono stretto dominante ${c.meanHz} ±${c.stdHz} Hz (${c.pct}% campioni)")
+            }
         }
-        return out
+        // 4. Brevi interruzioni/inversioni isolate
+        for (b in bands) {
+            for (g in b.glitches.filter { it.description.contains("inversione") }.take(2)) {
+                out.add("${b.label}: ${g.description}")
+            }
+        }
+        return out.take(MAX_SUMMARY_BULLETS)
     }
 
     /**
