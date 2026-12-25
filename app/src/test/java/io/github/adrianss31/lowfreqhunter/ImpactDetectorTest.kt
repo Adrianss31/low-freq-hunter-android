@@ -168,6 +168,33 @@ class ImpactDetectorTest {
     }
 
     @Test
+    fun ignoresRealisticBandLimitedQuietRoomNoiseAndSubSonicDrift() {
+        val events = ArrayList<ImpactDetector.ImpactEvent>()
+        val det = ImpactDetector(sr) { events.add(it) }
+        val rng = Random(2026)
+        // Simula 45 s di rumore reale da microfono UNPROCESSED: rumore filtrato 20–120 Hz (~ -85 dBFS),
+        // deriva sub-sonica < 15 Hz e leggero ronzio 49 Hz. Non deve generare falsi positivi!
+        var lpState = 0.0
+        val alpha = 2.0 * PI * 70.0 / (2.0 * PI * 70.0 + sr) // low-pass ~70 Hz
+        feed(det, 45.0) { _, t ->
+            val white = rng.nextGaussian()
+            lpState += alpha * (white - lpState)
+            val ambientSub = lpState * 0.00025 // ~ -85 dBFS in 20–120 Hz con fluttuazioni Rayleigh reali
+            val micHighFloor = white * 0.000018 // ~ -96 dBFS in 500–4000 Hz (fondo microfono Lenovo)
+            val subSonicDrift = 0.002 * sin(2.0 * PI * 6.0 * t) + 0.0015 // DC + 6 Hz pressione aria
+            val mainsHum = 0.00004 * sin(2.0 * PI * 49.0 * t)
+            var x = ambientSub + micHighFloor + subSonicDrift + mainsHum
+            // Un solo vero botto strutturale a t = 25.0 s (deve uscire come heavy_impact, NON scrape_drag né tonal_surge)
+            x += slabThud(t - 25.0, 0.006)
+            x
+        }
+        assertEquals("Expected exactly 1 real impact over 45s of realistic room noise, got: $events", 1, events.size)
+        assertEquals(ImpactDetector.CAT_HEAVY_IMPACT, events[0].category)
+        assertTrue("Expected sharp attack <= 140 ms, got ${events[0].attackMs}", events[0].attackMs <= 140)
+        assertTrue("Expected peakHz >= 32 Hz (no 23.4 Hz leak), got ${events[0].peakHz}", events[0].peakHz >= 32.0)
+    }
+
+    @Test
     fun migration5To6AndDossierImpactsExportWork() = runBlocking {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val helper = FrameworkSQLiteOpenHelperFactory().create(

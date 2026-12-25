@@ -46,10 +46,13 @@ class ImpactDetector(
 
         private const val FRAME_HZ = 50 // 20 ms
         private const val FRAME_MS = 20L
+        private const val ENV_FRAMES = 3 // 60 ms sliding RMS (hop 20 ms): smorza oscillazioni 20–120 Hz
+        private const val FLOOR_BLOCK_FRAMES = 10 // blocco da 200 ms per baseline
+        private const val FLOOR_WINDOW_BLOCKS = 75 // 15 s di storico a blocchi da 200 ms (p30 reale)
         private const val WARMUP_FRAMES = 75 // 1.5 s
         private const val FFT_SIZE = 4096 // ~85.3 ms @ 48 kHz -> 11.7 Hz/bin
-        private const val PRE_HIST_SIZE = 25 // 500 ms di storico 20 ms per stimare attackMs
-        private const val REFRACTORY_MS = 220L
+        private const val PRE_HIST_SIZE = 35 // 700 ms di storico 20 ms per stimare attackMs reale
+        private const val REFRACTORY_MS = 240L
         private const val WALK_MIN_GAP_MS = 300L
         private const val WALK_MAX_GAP_MS = 1150L
         private const val WALK_FLUSH_MS = 1350L
@@ -115,7 +118,14 @@ class ImpactDetector(
     private var sumMidSq = 0.0
     private var sumHighSq = 0.0
 
-    // Ring buffer PCM grezzo per FFT breve sui picchi (4096 campioni)
+    // Finestra scorrevole 60 ms (3 frame da 20 ms, hop 20 ms) per envelope stabile su 20–120 Hz
+    private val envSubLin = DoubleArray(ENV_FRAMES)
+    private val envMidLin = DoubleArray(ENV_FRAMES)
+    private val envHighLin = DoubleArray(ENV_FRAMES)
+    private var envIdx = 0
+    private var envCount = 0
+
+    // Ring buffer PCM già passato in HPF 20 Hz (niente DC / deriva sub-sonica < 20 Hz)
     private val pcmRing = FloatArray(FFT_SIZE)
     private var pcmRingPos = 0
     private var pcmRingFilled = 0
@@ -124,13 +134,24 @@ class ImpactDetector(
     private val fftIm = DoubleArray(FFT_SIZE)
     private val fftNorm = 2.0 / (FFT_SIZE * 0.5)
 
-    // Baseline adattive asimmetriche (dBFS)
+    // Baseline reale: 30° percentile di blocchi da 200 ms sugli ultimi 15 s (75 blocchi).
+    // Non insegue i buchi Rayleigh da 20 ms e resta stabile anche durante camminate di 5 s.
+    private var blkSubLinSum = 0.0
+    private var blkMidLinSum = 0.0
+    private var blkHighLinSum = 0.0
+    private var blkFrames = 0
+    private val floorRingSub = DoubleArray(FLOOR_WINDOW_BLOCKS)
+    private val floorRingMid = DoubleArray(FLOOR_WINDOW_BLOCKS)
+    private val floorRingHigh = DoubleArray(FLOOR_WINDOW_BLOCKS)
+    private val floorScratch = DoubleArray(FLOOR_WINDOW_BLOCKS)
+    private var floorRingPos = 0
+    private var floorRingCount = 0
     private var floorSub = -95.0
     private var floorMid = -98.0
     private var floorHigh = -100.0
     private var framesSeen = 0L
 
-    // Storico breve 20 ms per attack time
+    // Storico breve 20 ms (envelope 60 ms) per onset/attack time
     private val preSub = DoubleArray(PRE_HIST_SIZE) { -110.0 }
     private val preMs = LongArray(PRE_HIST_SIZE)
     private var preIdx = 0
@@ -156,12 +177,16 @@ class ImpactDetector(
         var maxDeltaSub: Double,
         var maxDeltaMid: Double,
         var maxDeltaHigh: Double,
+        var valleySincePeakDb: Double = peakSubDb,
+        var valleyMs: Long = peakMs,
         var decayMs: Int = 0,
         var decayReached: Boolean = false,
         var belowFrames: Int = 0,
         var peakSpectral: SpectralFeatures? = null,
         var settledSpectral: Boolean = false,
         var vibPeakDb: Double? = null,
+        val envMs: ArrayList<Long> = ArrayList(64),
+        val envSub: ArrayList<Double> = ArrayList(64),
     )
 
     private data class SpectralFeatures(
@@ -201,11 +226,13 @@ class ImpactDetector(
 
         for (i in 0 until n) {
             val x = pcm[i].toDouble()
-            pcmRing[pcmRingPos] = pcm[i]
+            val yHp20 = subHpf.process(x)
+            // Salva segnale già privato di DC e deriva < 20 Hz per evitare falsi picchi a 23.4 Hz nella FFT
+            pcmRing[pcmRingPos] = yHp20.toFloat()
             pcmRingPos = (pcmRingPos + 1) and (FFT_SIZE - 1)
             if (pcmRingFilled < FFT_SIZE) pcmRingFilled++
 
-            val ySub = subLpf.process(subHpf.process(x))
+            val ySub = subLpf.process(yHp20)
             val yMid = midLpf.process(midHpf.process(x))
             val yHigh = highLpf.process(highHpf.process(x))
             sumSubSq += ySub * ySub
@@ -215,14 +242,14 @@ class ImpactDetector(
 
             if (framePos >= frameSamples) {
                 val frameEndMs = (chunkStartMs + (i + 1) * 1000.0 / sampleRate).toLong()
-                val subDb = rmsToSinDbfs(sumSubSq / framePos)
-                val midDb = rmsToSinDbfs(sumMidSq / framePos)
-                val highDb = rmsToSinDbfs(sumHighSq / framePos)
+                val subLin = 2.0 * sumSubSq / framePos
+                val midLin = 2.0 * sumMidSq / framePos
+                val highLin = 2.0 * sumHighSq / framePos
                 sumSubSq = 0.0
                 sumMidSq = 0.0
                 sumHighSq = 0.0
                 framePos = 0
-                onFrame(subDb, midDb, highDb, frameEndMs)
+                onFrame(subLin, midLin, highLin, frameEndMs)
             }
         }
     }
@@ -252,7 +279,10 @@ class ImpactDetector(
         midHpf.reset(); midLpf.reset()
         highHpf.reset(); highLpf.reset()
         framePos = 0; sumSubSq = 0.0; sumMidSq = 0.0; sumHighSq = 0.0
+        envSubLin.fill(0.0); envMidLin.fill(0.0); envHighLin.fill(0.0); envIdx = 0; envCount = 0
         pcmRing.fill(0f); pcmRingPos = 0; pcmRingFilled = 0
+        blkSubLinSum = 0.0; blkMidLinSum = 0.0; blkHighLinSum = 0.0; blkFrames = 0
+        floorRingPos = 0; floorRingCount = 0
         framesSeen = 0L
         floorSub = -95.0; floorMid = -98.0; floorHigh = -100.0
         preSub.fill(-110.0); preMs.fill(0L); preIdx = 0
@@ -265,26 +295,58 @@ class ImpactDetector(
         }
     }
 
-    private fun onFrame(subDb: Double, midDb: Double, highDb: Double, nowMs: Long) {
-        // Aggiorna accumulatori del secondo corrente
+    private fun onFrame(subLin20: Double, midLin20: Double, highLin20: Double, nowMs: Long) {
+        val rawSubDb20 = 10.0 * log10(subLin20 + 1e-12)
+
+        // Aggiorna accumulatori del secondo corrente (mantiene picco 20 ms per impact_crest_db)
         synchronized(secLock) {
-            secSubLinSum += 10.0.pow(subDb / 10.0)
-            secHighLinSum += 10.0.pow(highDb / 10.0)
-            if (subDb > secSubPeakDb) secSubPeakDb = subDb
+            secSubLinSum += subLin20
+            secHighLinSum += highLin20
+            if (rawSubDb20 > secSubPeakDb) secSubPeakDb = rawSubDb20
             secFrameCount++
         }
 
+        // Envelope scorrevole 60 ms (3 frame da 20 ms) con step 20 ms
+        envSubLin[envIdx] = subLin20
+        envMidLin[envIdx] = midLin20
+        envHighLin[envIdx] = highLin20
+        envIdx = (envIdx + 1) % ENV_FRAMES
+        if (envCount < ENV_FRAMES) envCount++
+        var sSub = 0.0; var sMid = 0.0; var sHigh = 0.0
+        for (k in 0 until envCount) {
+            sSub += envSubLin[k]; sMid += envMidLin[k]; sHigh += envHighLin[k]
+        }
+        val subDb = 10.0 * log10(sSub / envCount + 1e-12)
+        val midDb = 10.0 * log10(sMid / envCount + 1e-12)
+        val highDb = 10.0 * log10(sHigh / envCount + 1e-12)
+
+        // Aggiorna baseline a blocchi da 200 ms (p30 sugli ultimi 15 s)
+        blkSubLinSum += subLin20
+        blkMidLinSum += midLin20
+        blkHighLinSum += highLin20
+        blkFrames++
+        if (blkFrames >= FLOOR_BLOCK_FRAMES) {
+            floorRingSub[floorRingPos] = 10.0 * log10(blkSubLinSum / blkFrames + 1e-12)
+            floorRingMid[floorRingPos] = 10.0 * log10(blkMidLinSum / blkFrames + 1e-12)
+            floorRingHigh[floorRingPos] = 10.0 * log10(blkHighLinSum / blkFrames + 1e-12)
+            floorRingPos = (floorRingPos + 1) % FLOOR_WINDOW_BLOCKS
+            if (floorRingCount < FLOOR_WINDOW_BLOCKS) floorRingCount++
+            floorSub = ringPercentile(floorRingSub, floorRingCount, 0.30)
+            floorMid = ringPercentile(floorRingMid, floorRingCount, 0.30)
+            floorHigh = ringPercentile(floorRingHigh, floorRingCount, 0.30)
+            blkSubLinSum = 0.0; blkMidLinSum = 0.0; blkHighLinSum = 0.0; blkFrames = 0
+        }
+
         framesSeen++
-        if (framesSeen == 1L) {
-            floorSub = subDb
-            floorMid = midDb
-            floorHigh = highDb
-        } else if (framesSeen <= WARMUP_FRAMES) {
-            // Warm-up veloce per agganciare subito il fondo della stanza
-            val a = 0.08
-            floorSub = if (subDb < floorSub) floorSub * 0.8 + subDb * 0.2 else floorSub * (1 - a) + subDb * a
-            floorMid = if (midDb < floorMid) floorMid * 0.8 + midDb * 0.2 else floorMid * (1 - a) + midDb * a
-            floorHigh = if (highDb < floorHigh) floorHigh * 0.8 + highDb * 0.2 else floorHigh * (1 - a) + highDb * a
+        if (floorRingCount == 0) {
+            // Primi 200 ms: inizializza subito il fondo
+            if (framesSeen == 1L) {
+                floorSub = subDb; floorMid = midDb; floorHigh = highDb
+            } else {
+                floorSub = floorSub * 0.8 + subDb * 0.2
+                floorMid = floorMid * 0.8 + midDb * 0.2
+                floorHigh = floorHigh * 0.8 + highDb * 0.2
+            }
         }
 
         // Flush camminata pendente se non arrivano nuovi passi entro WALK_FLUSH_MS
@@ -297,16 +359,28 @@ class ImpactDetector(
             val dSub = subDb - cur.baseSub
             val dMid = midDb - cur.baseMid
             val dHigh = highDb - cur.baseHigh
+            if (cur.envMs.size < 200) {
+                cur.envMs.add(nowMs)
+                cur.envSub.add(subDb)
+            }
             if (subDb > cur.peakSubDb) {
                 cur.peakSubDb = subDb
                 cur.peakMs = nowMs
+                cur.valleySincePeakDb = subDb
+                cur.valleyMs = nowMs
                 cur.decayReached = false
                 cur.peakSpectral = extractSpectralFeatures()
                 cur.settledSpectral = (nowMs - cur.onsetMs >= 90L)
-            } else if (!cur.settledSpectral && nowMs - cur.onsetMs >= 90L && subDb >= cur.peakSubDb - 3.0) {
-                // Finestra FFT 85 ms completamente riempita su segnali sostenuti (es. spunto frigo/motore)
-                cur.peakSpectral = extractSpectralFeatures()
-                cur.settledSpectral = true
+            } else {
+                if (subDb < cur.valleySincePeakDb) {
+                    cur.valleySincePeakDb = subDb
+                    cur.valleyMs = nowMs
+                }
+                if (!cur.settledSpectral && nowMs - cur.onsetMs >= 90L && subDb >= cur.peakSubDb - 3.0) {
+                    // Finestra FFT 85 ms completamente riempita su segnali sostenuti (es. spunto frigo/motore)
+                    cur.peakSpectral = extractSpectralFeatures()
+                    cur.settledSpectral = true
+                }
             }
             if (midDb > cur.peakMidDb) cur.peakMidDb = midDb
             if (highDb > cur.peakHighDb) cur.peakHighDb = highDb
@@ -322,22 +396,22 @@ class ImpactDetector(
                 cur.decayReached = true
             }
 
-            val subCloseThr = max(cur.baseSub + 3.5, cur.peakSubDb - 18.0)
-            val highCloseThr = max(cur.baseHigh + 5.0, cur.peakHighDb - 18.0)
-            val stillAbove = subDb >= subCloseThr || (cur.maxDeltaHigh >= 10.0 && highDb >= highCloseThr)
+            val subCloseThr = max(cur.baseSub + 5.0, cur.peakSubDb - 14.0)
+            val highCloseThr = max(cur.baseHigh + 6.0, cur.peakHighDb - 14.0)
+            val stillAbove = subDb >= subCloseThr || (cur.maxDeltaHigh >= 12.0 && highDb >= highCloseThr)
 
-            // Re-onset: nuovo passo/colpo netto mentre il precedente è già sceso di >=10 dB dal picco
-            val prevSub = preSub[(preIdx - 1 + PRE_HIST_SIZE) % PRE_HIST_SIZE]
-            val reOnset = nowMs - cur.peakMs >= REFRACTORY_MS &&
-                prevSub <= cur.peakSubDb - 10.0 &&
-                subDb - prevSub >= 6.0 &&
-                subDb >= cur.baseSub + 7.5 &&
-                subDb >= -84.0
+            // Re-onset: nuovo passo/colpo netto dopo una valle >= 7 dB sotto il picco precedente
+            val reOnset = nowMs - cur.peakMs >= 260L &&
+                cur.valleySincePeakDb <= cur.peakSubDb - 7.0 &&
+                subDb - cur.valleySincePeakDb >= 5.0 &&
+                subDb >= cur.baseSub + 8.5 &&
+                subDb >= -78.5
             if (reOnset) {
-                closeActive(cur, nowMs - FRAME_MS)
+                val splitEnd = max(cur.peakMs, cur.valleyMs)
+                closeActive(cur, splitEnd)
                 lastTriggerMs = nowMs
                 active = ActiveImpact(
-                    onsetMs = nowMs - FRAME_MS,
+                    onsetMs = cur.valleyMs,
                     peakMs = nowMs,
                     lastAboveMs = nowMs,
                     baseSub = cur.baseSub,
@@ -351,7 +425,10 @@ class ImpactDetector(
                     maxDeltaHigh = highDb - cur.baseHigh,
                     peakSpectral = extractSpectralFeatures(),
                     vibPeakDb = vibDb?.takeIf { it.isFinite() },
-                )
+                ).also {
+                    it.envMs.add(nowMs)
+                    it.envSub.add(subDb)
+                }
             } else {
                 if (stillAbove) {
                     cur.lastAboveMs = nowMs
@@ -360,8 +437,8 @@ class ImpactDetector(
                     cur.belowFrames++
                 }
 
-                // Chiudi dopo 80 ms (4 frame) sotto soglia o durata massima 4 s
-                if (cur.belowFrames >= 4 || nowMs - cur.onsetMs >= 4000L) {
+                // Chiudi dopo 60 ms (3 frame) sotto soglia o durata massima 3.5 s
+                if (cur.belowFrames >= 3 || nowMs - cur.onsetMs >= 3500L) {
                     closeActive(cur, nowMs)
                     active = null
                 }
@@ -369,11 +446,11 @@ class ImpactDetector(
         } else if (framesSeen > WARMUP_FRAMES) {
             val dSub = subDb - floorSub
             val dHigh = highDb - floorHigh
-            val triggerSub = dSub >= 7.5 && subDb >= -84.0
-            val triggerInRoom = dHigh >= 12.0 && highDb >= -90.0 && dSub >= 4.0
+            val triggerSub = (dSub >= 9.0 && subDb >= -78.0) || (dSub >= 11.5 && subDb >= -81.0)
+            val triggerInRoom = dHigh >= 14.0 && highDb >= -82.0 && dSub >= 5.0
             val refractoryOk = lastTriggerMs == Long.MIN_VALUE || nowMs - lastTriggerMs >= REFRACTORY_MS
             if ((triggerSub || triggerInRoom) && refractoryOk) {
-                val onset = findOnsetMs(floorSub + 3.0, nowMs)
+                val onset = findOnsetMs(floorSub + 5.0, nowMs)
                 lastTriggerMs = nowMs
                 active = ActiveImpact(
                     onsetMs = onset,
@@ -390,12 +467,10 @@ class ImpactDetector(
                     maxDeltaHigh = dHigh,
                     peakSpectral = extractSpectralFeatures(),
                     vibPeakDb = vibDb?.takeIf { it.isFinite() },
-                )
-            } else {
-                // Aggiornamento asimmetrico baseline: veloce verso il basso (~0.5 s), lento verso l'alto (~10 s)
-                floorSub = updateFloor(floorSub, subDb)
-                floorMid = updateFloor(floorMid, midDb)
-                floorHigh = updateFloor(floorHigh, highDb)
+                ).also {
+                    it.envMs.add(nowMs)
+                    it.envSub.add(subDb)
+                }
             }
         }
 
@@ -404,8 +479,13 @@ class ImpactDetector(
         preIdx = (preIdx + 1) % PRE_HIST_SIZE
     }
 
-    private fun updateFloor(cur: Double, v: Double): Double =
-        if (v < cur) cur * 0.96 + v * 0.04 else cur * 0.998 + v * 0.002
+    private fun ringPercentile(ring: DoubleArray, count: Int, q: Double): Double {
+        if (count <= 0) return -95.0
+        for (i in 0 until count) floorScratch[i] = ring[i]
+        java.util.Arrays.sort(floorScratch, 0, count)
+        val idx = ((count - 1) * q).roundToInt().coerceIn(0, count - 1)
+        return floorScratch[idx]
+    }
 
     private fun findOnsetMs(thrDb: Double, fallbackMs: Long): Long {
         var onset = fallbackMs - FRAME_MS
@@ -423,16 +503,35 @@ class ImpactDetector(
     }
 
     private fun closeActive(cur: ActiveImpact, nowMs: Long) {
-        val endMs = max(cur.lastAboveMs, cur.peakMs)
-        val durMs = max(FRAME_MS, endMs - cur.onsetMs)
-        val attackMs = max(FRAME_MS.toInt(), (cur.peakMs - cur.onsetMs).toInt())
-        val decayMs = if (cur.decayReached) cur.decayMs else max(FRAME_MS.toInt(), (endMs - cur.peakMs).toInt())
+        // Calcola onset ed end effettivi relativi al picco (-12 dB dal picco) così un lieve brusio
+        // precedente/successivo non allunga falsamente attackMs e durationMs trasformando un botto in scrape_drag.
+        val relThr = max(cur.baseSub + 5.0, cur.peakSubDb - 12.0)
+        var effOnset = cur.onsetMs
+        var effEnd = max(cur.lastAboveMs, cur.peakMs)
+        if (cur.envMs.isNotEmpty()) {
+            var peakIdx = cur.envMs.indexOfFirst { it >= cur.peakMs }
+            if (peakIdx < 0) peakIdx = cur.envMs.lastIndex
+            // Risali all'indietro dal picco finché il segnale resta sopra relThr
+            var i = peakIdx
+            while (i > 0 && cur.envSub[i - 1] >= relThr) i--
+            effOnset = if (i == 0) cur.onsetMs else cur.envMs[i]
+            // Avanza dal picco finché il segnale resta sopra relThr (per durata effettiva)
+            var j = peakIdx
+            while (j + 1 < cur.envMs.size && cur.envSub[j + 1] >= relThr) j++
+            effEnd = max(cur.peakMs, cur.envMs[j])
+        }
+        effOnset = min(effOnset, cur.peakMs)
+        effEnd = min(max(effEnd, cur.peakMs), max(nowMs, cur.peakMs))
+
+        val durMs = max(FRAME_MS, effEnd - effOnset)
+        val attackMs = max(FRAME_MS.toInt(), (cur.peakMs - effOnset).toInt())
+        val decayMs = if (cur.decayReached) cur.decayMs else max(FRAME_MS.toInt(), (effEnd - cur.peakMs).toInt())
         val spec = cur.peakSpectral ?: extractSpectralFeatures()
 
         val tr = RawTransient(
-            onsetMs = cur.onsetMs,
+            onsetMs = effOnset,
             peakMs = cur.peakMs,
-            endMs = endMs,
+            endMs = effEnd,
             durationMs = durMs,
             peakSubDb = cur.peakSubDb,
             peakHighDb = cur.peakHighDb,
@@ -446,11 +545,13 @@ class ImpactDetector(
         )
 
         // Candidato a far parte di una sequenza di passi?
-        val isTonalBurst = (tr.spec.tonalityDb >= 15.0 && tr.spec.flatness < 0.09 && tr.spec.subEnergyPct >= 60.0) ||
-            (tr.spec.tonalityDb >= 20.0 && tr.spec.subEnergyPct >= 65.0)
+        val isTonalBurst = tr.spec.peakHz >= 32.0 && (
+            (tr.spec.tonalityDb >= 15.0 && tr.spec.flatness < 0.09 && tr.spec.subEnergyPct >= 60.0) ||
+                (tr.spec.tonalityDb >= 20.0 && tr.spec.subEnergyPct >= 65.0)
+            )
         val isStepCandidate = tr.durationMs <= 680L &&
             tr.attackMs <= 180 &&
-            tr.deltaSubDb >= 7.0 &&
+            tr.deltaSubDb >= 8.0 &&
             !isTonalBurst
 
         if (isStepCandidate) {
@@ -568,26 +669,28 @@ class ImpactDetector(
         val slabRatio = tr.peakSubDb - tr.peakHighDb
         val sp = tr.spec
 
-        val isInRoom = (tr.deltaHighDb >= 6.0 && slabDelta < 4.0) ||
+        val isInRoom = (tr.deltaHighDb >= 6.0 && tr.peakHighDb >= -90.0 && slabDelta < 4.0) ||
             (sp.centroidHz >= 320.0 && sp.subEnergyPct < 45.0)
-        val isTonal = !isInRoom && (
+        // Richiede peakHz >= 32 Hz per escludere il bordo sub-sonico (~23 Hz)
+        val isTonal = !isInRoom && sp.peakHz >= 32.0 && (
             (sp.tonalityDb >= 15.0 && sp.flatness < 0.09 && sp.subEnergyPct >= 60.0) ||
                 (sp.tonalityDb >= 20.0 && sp.subEnergyPct >= 65.0)
             )
-        val isSlowRumble = tr.attackMs >= 220 && tr.durationMs >= 800 && tr.deltaSubDb < 15.0
-        val isScrapeDrag = tr.durationMs >= 420 && tr.deltaMidDb >= 6.0 && slabDelta >= 0.5 && tr.attackMs >= 80
-        val isHeavyImpact = tr.deltaSubDb >= 9.5 && tr.attackMs <= 120 && slabDelta >= 4.0
+        val isHeavyImpact = tr.deltaSubDb >= 10.5 && tr.attackMs <= 140 && tr.durationMs <= 650 && slabDelta >= 4.0
+        val isSlowRumble = tr.attackMs >= 220 && tr.durationMs >= 700 && tr.deltaSubDb < 16.0
+        val isScrapeDrag = tr.durationMs >= 450 && tr.deltaMidDb >= 6.5 && slabDelta >= 0.5 &&
+            (tr.attackMs >= 100 || tr.durationMs >= 650)
 
         val (category, likelyExternal, conf) = when {
             isInRoom -> Triple(CAT_IN_ROOM_NOISE, false, (60 + max(0.0, tr.deltaHighDb - 5.0) * 2.5 + if (sp.centroidHz > 450) 10 else 0).roundToInt().coerceIn(55, 95))
             isTonal -> Triple(CAT_TONAL_SURGE, false, (65 + (sp.tonalityDb - 14.0) * 2.0).roundToInt().coerceIn(60, 96))
-            isSlowRumble -> Triple(CAT_SLOW_RUMBLE, true, (62 + min(20.0, tr.durationMs / 100.0)).roundToInt().coerceIn(55, 90))
-            isScrapeDrag -> Triple(CAT_SCRAPE_DRAG, slabDelta >= 3.5, (58 + min(22.0, tr.deltaMidDb * 1.5)).roundToInt().coerceIn(52, 88))
             isHeavyImpact -> Triple(
                 CAT_HEAVY_IMPACT,
                 true,
-                (62 + min(18.0, (tr.deltaSubDb - 9.0) * 2.0) + min(14.0, (slabDelta - 4.0) * 1.5)).roundToInt().coerceIn(60, 96),
+                (62 + min(18.0, (tr.deltaSubDb - 10.0) * 2.0) + min(14.0, (slabDelta - 4.0) * 1.5)).roundToInt().coerceIn(60, 96),
             )
+            isSlowRumble -> Triple(CAT_SLOW_RUMBLE, true, (62 + min(20.0, tr.durationMs / 100.0)).roundToInt().coerceIn(55, 90))
+            isScrapeDrag -> Triple(CAT_SCRAPE_DRAG, slabDelta >= 3.5, (58 + min(22.0, tr.deltaMidDb * 1.5)).roundToInt().coerceIn(52, 88))
             else -> Triple(
                 CAT_STRUCTURAL_THUD,
                 slabDelta >= 3.0 && sp.subEnergyPct >= 50.0,
@@ -625,10 +728,13 @@ class ImpactDetector(
         if (pcmRingFilled < FFT_SIZE / 2) {
             return SpectralFeatures(60.0, 120.0, 4.0, 0.3, 60.0)
         }
-        // Copia gli ultimi FFT_SIZE campioni dal ring in ordine cronologico
+        // Copia gli ultimi FFT_SIZE campioni (già HPF 20 Hz) rimuovendo eventuale offset DC residuo
         val start = pcmRingPos
+        var dc = 0.0
+        for (i in 0 until FFT_SIZE) dc += pcmRing[(start + i) and (FFT_SIZE - 1)].toDouble()
+        dc /= FFT_SIZE
         for (i in 0 until FFT_SIZE) {
-            val s = pcmRing[(start + i) and (FFT_SIZE - 1)].toDouble()
+            val s = pcmRing[(start + i) and (FFT_SIZE - 1)].toDouble() - dc
             fftRe[i] = s * hann[i]
             fftIm[i] = 0.0
         }
@@ -702,8 +808,6 @@ class ImpactDetector(
         val m = hypot(fftRe[k], fftIm[k]) * fftNorm
         return m * m + 1e-24
     }
-
-    private fun rmsToSinDbfs(meanSq: Double): Double = 10.0 * log10(2.0 * meanSq + 1e-12)
 
     private fun medianOf(xs: List<Double>): Double {
         if (xs.isEmpty()) return 0.0

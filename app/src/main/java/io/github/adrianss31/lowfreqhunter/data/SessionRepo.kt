@@ -174,7 +174,7 @@ class SessionRecorder(
     }
 
     fun addImpact(ev: ImpactDetector.ImpactEvent) {
-        if (closed || impactsStored >= 2000) return
+        if (closed || impactsStored >= 4000) return
         impactsStored++
         val entity = ImpactEntity(
             id = UUID.randomUUID().toString(),
