@@ -30,6 +30,10 @@ class CaptureEngine(
     @Volatile
     var pcmTap: ((FloatArray, Int) -> Unit)? = null
 
+    /** Tap sempre attivo opzionale sul PCM grezzo per il rilevatore di impatti/passi (zero WAV). */
+    @Volatile
+    var impactTap: ((FloatArray, Int, Long) -> Unit)? = null
+
     @Volatile var onError: ((String) -> Unit)? = null
 
     /** Ultimo istante (epoch ms) in cui il microfono ha consegnato dati:
@@ -161,6 +165,7 @@ class CaptureEngine(
                 }
                 failures = 0
                 lastDataMs = System.currentTimeMillis()
+                runCatching { impactTap?.invoke(chunk, n, lastDataMs) }
                 runCatching { pcmTap?.invoke(chunk, n) }.onFailure {
                     pcmTap = null
                     onError?.invoke("Scrittura clip non riuscita: ${it.message}")
@@ -195,5 +200,6 @@ class CaptureEngine(
             rec.release()
         }
         pcmTap = null
+        impactTap = null
     }
 }

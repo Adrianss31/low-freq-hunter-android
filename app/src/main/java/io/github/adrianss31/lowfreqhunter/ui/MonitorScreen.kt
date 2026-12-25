@@ -870,6 +870,29 @@ private fun SessionCard(settings: AppSettings, bus: MonitorBus.State, now: Long)
                 }
             }
         }
+        // Tag 1-tap per impatti, passi vicini e calibrazione rumori di casa (zero WAV)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            for ((lbl, payload) in listOf(
+                "PASSI VICINI" to "nota: passi/colpi vicini",
+                "BOTTO/PORTA" to "nota: botto o porta sbattuta",
+                "TEST PASSI" to "nota: calibrazione miei passi",
+                "TEST LETTO" to "nota: calibrazione movimento letto",
+            )) {
+                Key(
+                    Modifier.weight(1f).height(32.dp),
+                    bg = Lfh.Panel3,
+                    radius = 7.dp,
+                    depth = 1.dp,
+                    hap = Hap.TICK,
+                    onClick = {
+                        MonitorService.instance?.addMarker(payload)
+                        shell.toast("Segnato · ${fmtClockShort(System.currentTimeMillis())}")
+                    },
+                ) {
+                    Mono(lbl, size = 8.sp, color = Lfh.PaperDim, weight = FontWeight.SemiBold, spacing = 0.03.em, maxLines = 1)
+                }
+            }
+        }
         val keyBg by animateColorAsState(if (noteOpen) Lfh.Panel3 else Lfh.Key, label = "noteBg")
         Key(Modifier.fillMaxWidth().height(42.dp), bg = keyBg, depth = if (noteOpen) 0.dp else 2.dp, onClick = { noteOpen = !noteOpen }) {
             Mono(

@@ -1,6 +1,7 @@
 package io.github.adrianss31.lowfreqhunter.engine
 
 import io.github.adrianss31.lowfreqhunter.dsp.Bands
+import io.github.adrianss31.lowfreqhunter.dsp.ImpactDetector
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
@@ -45,6 +46,10 @@ class NightEngine(
     /** Aggiornati dall'esterno; entrano nei campioni e nel canale V. */
     @Volatile var batteryPct: Int? = null
     @Volatile var vibDb: Double? = null
+    /** Provider opzionale delle metriche sub-secondo (20–120 / 500–4000 Hz / crest) da ImpactDetector. */
+    @Volatile var secondMetricsProvider: (() -> ImpactDetector.SecondMetrics?)? = null
+    /** Callback opzionale per chiudere impatti/camminate pendenti su gap o stop. */
+    @Volatile var onImpactFlush: ((Long) -> Unit)? = null
 
     private val sms = HashMap<String, EventStateMachine>()
 
@@ -193,6 +198,7 @@ class NightEngine(
             val m = secDomHz.size / 2
             if (secDomHz.size % 2 == 1) secDomHz[m] else 0.5 * (secDomHz[m - 1] + secDomHz[m])
         }
+        val im = secondMetricsProvider?.invoke()
         sink.onSample(
             SampleData(
                 t = t,
@@ -202,6 +208,9 @@ class NightEngine(
                 vibDb = vib?.let { (it * 100).roundToInt() / 100.0 },
                 battPct = batteryPct,
                 prom = avgProm,
+                subDb = im?.subDb,
+                highDb = im?.highDb,
+                crestDb = im?.crestDb,
             )
         )
 
@@ -251,6 +260,7 @@ class NightEngine(
         for (pd in pulses.values) {
             pd.flush()?.let { sink.onEvent(it) }
         }
+        onImpactFlush?.invoke(fromS * 1000L)
         emitSlice(fromS)
         lastSliceT = toS
         secDomHz.clear()
@@ -273,6 +283,7 @@ class NightEngine(
         for (pd in pulses.values) {
             pd.flush()?.let { sink.onEvent(it) }
         }
+        onImpactFlush?.invoke(nowMs)
         emitSlice(endS)
         started = false
     }

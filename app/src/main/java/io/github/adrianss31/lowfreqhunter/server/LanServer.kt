@@ -427,6 +427,7 @@ class LanServer(
             rest.endsWith(".json") -> Pair(rest.removeSuffix(".json"), "json")
             rest.endsWith("/eventi.csv") -> Pair(rest.removeSuffix("/eventi.csv"), "ecsv")
             rest.endsWith("/campioni.csv") -> Pair(rest.removeSuffix("/campioni.csv"), "scsv")
+            rest.endsWith("/impatti.csv") -> Pair(rest.removeSuffix("/impatti.csv"), "icsv")
             else -> Pair(rest, "data")
         }
         if (kind == "data") {
@@ -468,6 +469,7 @@ class LanServer(
             }
             "json" -> download(Exporter.json(b, calibProvider()), "application/json", "${Exporter.baseName(b)}.json")
             "ecsv" -> download(Exporter.eventsCsv(b), "text/csv", "${Exporter.baseName(b)}_eventi.csv")
+            "icsv" -> download(Exporter.impactsCsv(b), "text/csv", "${Exporter.baseName(b)}_impatti.csv")
             else -> download(Exporter.samplesCsv(b), "text/csv", "${Exporter.baseName(b)}_campioni.csv")
         }
     }

@@ -42,6 +42,40 @@ data class SampleEntity(
     val vibDb: Double?,           // canale V, dB rel 1 g
     val battPct: Int?,
     @ColumnInfo(defaultValue = "'{}'") val promJson: String = "{}", // Map<bandId, prominenza dB>
+    val subDb: Double? = null,    // 20–120 Hz media 1 s (dBFS)
+    val highDb: Double? = null,   // 500–4000 Hz media 1 s (dBFS)
+    val crestDb: Double? = null,  // impulsività 20 ms − media 1 s (dB)
+)
+
+/** Impatti / camminate classificati in tempo reale senza salvare audio WAV. */
+@Entity(tableName = "impacts")
+data class ImpactEntity(
+    @PrimaryKey val id: String,
+    @ColumnInfo(index = true) val sessionId: String,
+    val startMs: Long,
+    val endMs: Long,
+    val durationMs: Long,
+    val category: String,
+    val confidencePct: Int,
+    val likelyExternal: Boolean,
+    val peakSubDb: Double,
+    val deltaSubDb: Double,
+    val deltaMidDb: Double,
+    val deltaHighDb: Double,
+    val slabDeltaDb: Double,
+    val slabRatioDb: Double,
+    val attackMs: Int,
+    val decayMs: Int,
+    val peakHz: Double,
+    val centroidHz: Double,
+    val tonalityDb: Double,
+    val flatness: Double,
+    val subEnergyPct: Double,
+    val stepCount: Int = 1,
+    val cadenceHz: Double? = null,
+    val stepIntervalMs: Int? = null,
+    val stepJitterMs: Int? = null,
+    val vibPeakDb: Double? = null,
 )
 
 @Entity(tableName = "events")
@@ -145,6 +179,9 @@ interface LfhDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertClip(c: ClipEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertImpact(i: ImpactEntity)
+
     @Query("SELECT * FROM samples WHERE sessionId = :id ORDER BY t")
     suspend fun samples(id: String): List<SampleEntity>
 
@@ -159,6 +196,9 @@ interface LfhDao {
 
     @Query("SELECT * FROM clips WHERE sessionId = :id ORDER BY t")
     suspend fun clips(id: String): List<ClipEntity>
+
+    @Query("SELECT * FROM impacts WHERE sessionId = :id ORDER BY startMs")
+    suspend fun impacts(id: String): List<ImpactEntity>
 
     // eventi di più sessioni in un colpo (heatmap di ricorrenza)
     @Query("SELECT * FROM events WHERE sessionId IN (:ids)")
@@ -245,15 +285,18 @@ interface LfhDao {
 
     @Query("DELETE FROM clips WHERE sessionId = :id")
     suspend fun deleteClips(id: String)
+
+    @Query("DELETE FROM impacts WHERE sessionId = :id")
+    suspend fun deleteImpacts(id: String)
 }
 
 @Database(
     entities = [
         SessionEntity::class, SampleEntity::class, EventEntity::class,
         SliceEntity::class, MarkerEntity::class, ClipEntity::class,
-        SurveyEntity::class, SurveyPointEntity::class,
+        SurveyEntity::class, SurveyPointEntity::class, ImpactEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 abstract class LfhDb : RoomDatabase() {
@@ -301,12 +344,35 @@ abstract class LfhDb : RoomDatabase() {
             }
         }
 
+        // v5 → v6: telemetria zero-WAV per impatti/passi (subDb, highDb, crestDb su samples + tabella impacts).
+        internal val MIGRATION_5_6 = object : androidx.room.migration.Migration(5, 6) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE samples ADD COLUMN subDb REAL")
+                db.execSQL("ALTER TABLE samples ADD COLUMN highDb REAL")
+                db.execSQL("ALTER TABLE samples ADD COLUMN crestDb REAL")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `impacts` (" +
+                        "`id` TEXT NOT NULL, `sessionId` TEXT NOT NULL, " +
+                        "`startMs` INTEGER NOT NULL, `endMs` INTEGER NOT NULL, `durationMs` INTEGER NOT NULL, " +
+                        "`category` TEXT NOT NULL, `confidencePct` INTEGER NOT NULL, `likelyExternal` INTEGER NOT NULL, " +
+                        "`peakSubDb` REAL NOT NULL, `deltaSubDb` REAL NOT NULL, `deltaMidDb` REAL NOT NULL, `deltaHighDb` REAL NOT NULL, " +
+                        "`slabDeltaDb` REAL NOT NULL, `slabRatioDb` REAL NOT NULL, " +
+                        "`attackMs` INTEGER NOT NULL, `decayMs` INTEGER NOT NULL, " +
+                        "`peakHz` REAL NOT NULL, `centroidHz` REAL NOT NULL, `tonalityDb` REAL NOT NULL, " +
+                        "`flatness` REAL NOT NULL, `subEnergyPct` REAL NOT NULL, " +
+                        "`stepCount` INTEGER NOT NULL, `cadenceHz` REAL, `stepIntervalMs` INTEGER, `stepJitterMs` INTEGER, `vibPeakDb` REAL, " +
+                        "PRIMARY KEY(`id`))",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_impacts_sessionId` ON `impacts` (`sessionId`)")
+            }
+        }
+
         @Volatile private var instance: LfhDb? = null
 
         fun get(context: Context): LfhDb =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(context.applicationContext, LfhDb::class.java, "lfh.db")
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .build()
                     .also { instance = it }
             }

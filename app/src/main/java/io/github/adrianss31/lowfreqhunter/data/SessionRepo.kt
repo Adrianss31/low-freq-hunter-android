@@ -1,5 +1,6 @@
 package io.github.adrianss31.lowfreqhunter.data
 
+import io.github.adrianss31.lowfreqhunter.dsp.ImpactDetector
 import io.github.adrianss31.lowfreqhunter.engine.Channels
 import io.github.adrianss31.lowfreqhunter.engine.EngineCfg
 import io.github.adrianss31.lowfreqhunter.engine.EventData
@@ -48,6 +49,7 @@ class SessionRecorder(
     private val writes = Channel<suspend () -> Unit>(capacity = Channel.UNLIMITED)
     private val sampleBuf = ArrayList<SampleEntity>()
     private var lastFlushMs = System.currentTimeMillis()
+    @Volatile private var impactsStored = 0
 
     private var session = resume?.copy(endedAt = null) ?: SessionEntity(
         id = sessionId,
@@ -114,6 +116,9 @@ class SessionRecorder(
             vibDb = s.vibDb,
             battPct = s.battPct,
             promJson = if (s.prom.isEmpty()) "{}" else json.encodeToString(s.prom),
+            subDb = s.subDb,
+            highDb = s.highDb,
+            crestDb = s.crestDb,
         )
         session = session.copy(lastT = s.t)
         synchronized(sampleBuf) { sampleBuf.add(entity) }
@@ -168,6 +173,40 @@ class SessionRecorder(
         enqueue { dao.insertClip(ClipEntity(UUID.randomUUID().toString(), sessionId, band, t, path, mime)) }
     }
 
+    fun addImpact(ev: ImpactDetector.ImpactEvent) {
+        if (closed || impactsStored >= 2000) return
+        impactsStored++
+        val entity = ImpactEntity(
+            id = UUID.randomUUID().toString(),
+            sessionId = sessionId,
+            startMs = ev.startMs,
+            endMs = ev.endMs,
+            durationMs = ev.durationMs,
+            category = ev.category,
+            confidencePct = ev.confidencePct,
+            likelyExternal = ev.likelyExternal,
+            peakSubDb = ev.peakSubDb,
+            deltaSubDb = ev.deltaSubDb,
+            deltaMidDb = ev.deltaMidDb,
+            deltaHighDb = ev.deltaHighDb,
+            slabDeltaDb = ev.slabDeltaDb,
+            slabRatioDb = ev.slabRatioDb,
+            attackMs = ev.attackMs,
+            decayMs = ev.decayMs,
+            peakHz = ev.peakHz,
+            centroidHz = ev.centroidHz,
+            tonalityDb = ev.tonalityDb,
+            flatness = ev.flatness,
+            subEnergyPct = ev.subEnergyPct,
+            stepCount = ev.stepCount,
+            cadenceHz = ev.cadenceHz,
+            stepIntervalMs = ev.stepIntervalMs,
+            stepJitterMs = ev.stepJitterMs,
+            vibPeakDb = ev.vibPeakDb,
+        )
+        enqueue { dao.insertImpact(entity) }
+    }
+
     fun flush() {
         val batch: List<SampleEntity>
         synchronized(sampleBuf) {
@@ -215,5 +254,6 @@ suspend fun deleteSessionData(dao: LfhDao, id: String) {
     dao.deleteSlices(id)
     dao.deleteMarkers(id)
     dao.deleteClips(id)
+    dao.deleteImpacts(id)
     dao.deleteSession(id)
 }

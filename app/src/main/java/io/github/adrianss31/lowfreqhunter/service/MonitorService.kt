@@ -26,6 +26,7 @@ import io.github.adrianss31.lowfreqhunter.data.windowStartMs
 import io.github.adrianss31.lowfreqhunter.data.validate
 import io.github.adrianss31.lowfreqhunter.dsp.Bands
 import io.github.adrianss31.lowfreqhunter.dsp.Ema
+import io.github.adrianss31.lowfreqhunter.dsp.ImpactDetector
 import io.github.adrianss31.lowfreqhunter.dsp.MovingMedian
 import io.github.adrianss31.lowfreqhunter.engine.Channels
 import io.github.adrianss31.lowfreqhunter.engine.EngineCfg
@@ -94,6 +95,7 @@ class MonitorService : Service() {
     // registrazione continua: letti anche dal thread di cattura
     @Volatile private var engine: NightEngine? = null
     @Volatile private var recorder: SessionRecorder? = null
+    @Volatile private var impactDetector: ImpactDetector? = null
     private var vib: VibrationEngine? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var cfg: EngineCfg = EngineCfg()
@@ -233,6 +235,10 @@ class MonitorService : Service() {
         val eng = NightEngine(cfg, sink)
         engine = eng
         eng.batteryPct = readBattery()
+        val imp = ImpactDetector(cap.actualSampleRate) { ev -> recorder?.addImpact(ev) }
+        impactDetector = imp
+        eng.secondMetricsProvider = { impactDetector?.consumeSecondMetrics() }
+        eng.onImpactFlush = { ms -> impactDetector?.flush(ms) }
         eng.start(System.currentTimeMillis())
 
         if (!startCapture(cap)) {
@@ -245,7 +251,10 @@ class MonitorService : Service() {
             val v = VibrationEngine(this)
             val targets = cfg.enabledBands().associate { it.id to it.center }
             if (v.start(
-                    onLevel = { db -> engine?.vibDb = db },
+                    onLevel = { db ->
+                        engine?.vibDb = db
+                        impactDetector?.vibDb = db
+                    },
                     targets = targets,
                     tuned = cfg.vib.bandTuned,
                     onReading = { r ->
@@ -296,6 +305,7 @@ class MonitorService : Service() {
 
     private fun startCapture(cap: CaptureEngine): Boolean {
         cap.onError = { MonitorBus.error.value = it }
+        cap.impactTap = { pcm, n, ms -> impactDetector?.processPcm(pcm, n, ms) }
         if (cfg.clipsEnabled) {
             val preS = minOf(25, cfg.minOnS + 3)
             val rb = PcmRingBuffer(cap.actualSampleRate * preS)
@@ -351,6 +361,9 @@ class MonitorService : Service() {
         )
         val eng = NightEngine(cfg, sink)
         eng.batteryPct = readBattery()
+        impactDetector?.reset()
+        eng.secondMetricsProvider = { impactDetector?.consumeSecondMetrics() }
+        eng.onImpactFlush = { ms -> impactDetector?.flush(ms) }
         eng.start(now)
         engine = eng
         updateNotification()
@@ -410,13 +423,20 @@ class MonitorService : Service() {
         )
         val eng = NightEngine(cfg, sink)
         eng.batteryPct = readBattery()
+        val imp = ImpactDetector(cap.actualSampleRate) { ev -> recorder?.addImpact(ev) }
+        impactDetector = imp
+        eng.secondMetricsProvider = { impactDetector?.consumeSecondMetrics() }
+        eng.onImpactFlush = { ms -> impactDetector?.flush(ms) }
         eng.start(now)
         engine = eng
         if (cfg.vib.enabled) {
             val v = VibrationEngine(this)
             val targets = cfg.enabledBands().associate { it.id to it.center }
             if (v.start(
-                    onLevel = { db -> engine?.vibDb = db },
+                    onLevel = { db ->
+                        engine?.vibDb = db
+                        impactDetector?.vibDb = db
+                    },
                     targets = targets,
                     tuned = cfg.vib.bandTuned,
                     onReading = { r ->
@@ -596,6 +616,7 @@ class MonitorService : Service() {
         capture?.stop()
         vib?.stop()
         finishEngine(System.currentTimeMillis())
+        impactDetector = null
         clipWriter?.let { runCatching { it.close() } }
         clipWriter = null
         preRoll = null

@@ -1,5 +1,6 @@
 package io.github.adrianss31.lowfreqhunter.engine
 
+import io.github.adrianss31.lowfreqhunter.dsp.ImpactDetector
 import kotlinx.serialization.Serializable
 import java.time.Instant
 import kotlin.math.abs
@@ -35,6 +36,9 @@ object SessionAnalyzer {
         val domHz: Double,
         val vibDb: Double? = null,
         val prom: Map<String, Double> = emptyMap(),
+        val subDb: Double? = null,
+        val highDb: Double? = null,
+        val crestDb: Double? = null,
     )
 
     @Serializable
@@ -161,6 +165,41 @@ object SessionAnalyzer {
     )
 
     @Serializable
+    data class ImpactHourSummary(
+        val hourUtc: String,
+        val startT: Long,
+        val footstepWalks: Int,
+        val totalWalkSteps: Int,
+        val heavyImpacts: Int,
+        val structuralThuds: Int,
+        val scrapeDrags: Int,
+        val inRoomNoises: Int,
+        val slowRumbles: Int,
+        val maxPeakSubDb: Double? = null,
+    )
+
+    @Serializable
+    data class ImpactAnalysis(
+        /** "realtime_20ms" (ImpactDetector sub-secondo) | "fallback_1hz" (sessioni storiche pre-v1.5). */
+        val source: String,
+        val totalDetected: Int,
+        val footstepWalks: Int,
+        val totalWalkSteps: Int,
+        val inRoomWalks: Int,
+        val heavyImpacts: Int,
+        val structuralThuds: Int,
+        val scrapeDrags: Int,
+        val inRoomNoises: Int,
+        val tonalSurgesFiltered: Int,
+        val slowRumbles: Int,
+        val estimatedSlabResonanceHz: Double? = null,
+        val medianExternalSlabDeltaDb: Double? = null,
+        val medianInRoomSlabDeltaDb: Double? = null,
+        val hourlyBreakdown: List<ImpactHourSummary> = emptyList(),
+        val topExternalEvents: List<ImpactDetector.ImpactEvent> = emptyList(),
+    )
+
+    @Serializable
     data class SessionAnalysis(
         val sampleCount: Int,
         val durationS: Long,
@@ -168,6 +207,7 @@ object SessionAnalyzer {
         val baselineShifts: List<BaselineShift>,
         val dominantClusters: List<FreqCluster>,
         val summaryBullets: List<String>,
+        val impactAnalysis: ImpactAnalysis? = null,
     )
 
     private const val MIN_TONAL_PROM_DB = 6.0
@@ -262,11 +302,15 @@ object SessionAnalyzer {
         val durationS: Long get() = endT - startT + 1
     }
 
-    fun analyze(samples: List<Sample>, cfg: EngineCfg): SessionAnalysis {
-        if (samples.isEmpty()) {
-            return SessionAnalysis(0, 0, emptyList(), emptyList(), emptyList(), emptyList())
+    fun analyze(
+        samples: List<Sample>,
+        cfg: EngineCfg,
+        impacts: List<ImpactDetector.ImpactEvent> = emptyList(),
+    ): SessionAnalysis {
+        if (samples.isEmpty() && impacts.isEmpty()) {
+            return SessionAnalysis(0, 0, emptyList(), emptyList(), emptyList(), emptyList(), null)
         }
-        val durationS = maxOf(0L, samples.last().t - samples.first().t)
+        val durationS = if (samples.size >= 2) maxOf(0L, samples.last().t - samples.first().t) else 0L
         val bands = cfg.enabledBands()
         val bandResults = ArrayList<BandAnalysis>()
         val transitionCandidates = ArrayList<Triple<String, String, Long>>() // bandId, label, endT
@@ -363,7 +407,8 @@ object SessionAnalyzer {
             .take(MAX_SHIFTS)
             .sortedBy { it.transitionT }
         val clusters = clusterDominantHz(samples)
-        val bullets = buildSummary(bandResults, shifts, clusters)
+        val impactAnalysis = buildImpactAnalysis(samples, impacts)
+        val bullets = buildSummary(bandResults, shifts, clusters, impactAnalysis)
 
         return SessionAnalysis(
             sampleCount = samples.size,
@@ -372,6 +417,7 @@ object SessionAnalyzer {
             baselineShifts = shifts,
             dominantClusters = clusters,
             summaryBullets = bullets,
+            impactAnalysis = impactAnalysis,
         )
     }
 
@@ -940,10 +986,192 @@ object SessionAnalyzer {
         return clusters
     }
 
+    private fun buildImpactAnalysis(
+        samples: List<Sample>,
+        impacts: List<ImpactDetector.ImpactEvent>,
+    ): ImpactAnalysis? {
+        if (impacts.isNotEmpty()) {
+            return summarizeImpactEvents(impacts, source = "realtime_20ms")
+        }
+        if (samples.size < 60) return null
+        // Fallback 1 Hz per sessioni storiche registrate prima della v1.5
+        val byMin = samples.groupBy { it.t / 60 }
+        val minRef = byMin.mapValues { (_, vs) -> median(vs.map { it.ref }) }
+        val minHigh = byMin.mapValues { (_, vs) ->
+            val hs = vs.mapNotNull { it.highDb }
+            if (hs.size >= 5) median(hs) else Double.NaN
+        }
+        val detected = ArrayList<ImpactDetector.ImpactEvent>()
+        var i = 0
+        while (i < samples.size) {
+            val s = samples[i]
+            val baseRef = minRef[s.t / 60] ?: Double.NaN
+            val dRef = if (baseRef.isFinite()) s.ref - baseRef else 0.0
+            if (dRef >= 8.5 && s.ref >= -75.0) {
+                var j = i
+                var pkIdx = i
+                var pkRef = s.ref
+                while (j + 1 < samples.size && samples[j + 1].t - samples[j].t <= 3) {
+                    val nxt = samples[j + 1]
+                    val br = minRef[nxt.t / 60] ?: baseRef
+                    if (nxt.ref - br >= 6.0) {
+                        j++
+                        if (nxt.ref > pkRef) {
+                            pkRef = nxt.ref
+                            pkIdx = j
+                        }
+                    } else break
+                }
+                val pk = samples[pkIdx]
+                val pkDelta = pk.ref - (minRef[pk.t / 60] ?: baseRef)
+                val maxProm = pk.prom.values.maxOrNull() ?: 0.0
+                val dHigh = if (pk.highDb != null && (minHigh[pk.t / 60]?.isFinite() == true)) {
+                    pk.highDb - minHigh[pk.t / 60]!!
+                } else 0.0
+                val isTonal = maxProm >= 16.0 && (pk.domHz in 45.0..54.0 || pk.domHz in 96.0..104.0)
+                val isInRoom = (dHigh >= 6.0 && pkDelta - dHigh < 3.5) || pk.domHz >= 125.0
+                val cat = when {
+                    isTonal -> ImpactDetector.CAT_TONAL_SURGE
+                    isInRoom -> ImpactDetector.CAT_IN_ROOM_NOISE
+                    pkDelta >= 12.0 -> ImpactDetector.CAT_HEAVY_IMPACT
+                    else -> ImpactDetector.CAT_STRUCTURAL_THUD
+                }
+                detected.add(
+                    ImpactDetector.ImpactEvent(
+                        startMs = samples[i].t * 1000L,
+                        endMs = samples[j].t * 1000L + 1000L,
+                        durationMs = maxOf(1000L, (samples[j].t - samples[i].t + 1) * 1000L),
+                        category = cat,
+                        confidencePct = if (isTonal || isInRoom) 65 else 55,
+                        likelyExternal = !isTonal && !isInRoom,
+                        peakSubDb = r2(pk.subDb ?: pk.ref),
+                        deltaSubDb = r1(pkDelta),
+                        deltaMidDb = 0.0,
+                        deltaHighDb = r1(dHigh),
+                        slabDeltaDb = r1(pkDelta - dHigh),
+                        slabRatioDb = r1((pk.subDb ?: pk.ref) - (pk.highDb ?: -100.0)),
+                        attackMs = 500,
+                        decayMs = 500,
+                        peakHz = r1(pk.domHz),
+                        centroidHz = r1(pk.domHz),
+                        tonalityDb = r1(maxProm),
+                        flatness = 0.3,
+                        subEnergyPct = if (isInRoom) 35.0 else 70.0,
+                        stepCount = 1,
+                        vibPeakDb = pk.vibDb,
+                    ),
+                )
+                i = j + 1
+            } else {
+                i++
+            }
+        }
+        return if (detected.isEmpty()) null else summarizeImpactEvents(detected, source = "fallback_1hz")
+    }
+
+    private fun summarizeImpactEvents(
+        impacts: List<ImpactDetector.ImpactEvent>,
+        source: String,
+    ): ImpactAnalysis {
+        var walks = 0
+        var walkSteps = 0
+        var inRoomWalks = 0
+        var heavy = 0
+        var thuds = 0
+        var drags = 0
+        var inRoom = 0
+        var tonal = 0
+        var rumbles = 0
+
+        val extPeakHz = ArrayList<Double>()
+        val extSlabDelta = ArrayList<Double>()
+        val inRoomSlabDelta = ArrayList<Double>()
+        val byHour = sortedMapOf<Long, ArrayList<ImpactDetector.ImpactEvent>>()
+
+        for (e in impacts) {
+            when (e.category) {
+                ImpactDetector.CAT_FOOTSTEP_WALK -> { walks++; walkSteps += e.stepCount }
+                ImpactDetector.CAT_IN_ROOM_WALK -> inRoomWalks++
+                ImpactDetector.CAT_HEAVY_IMPACT -> heavy++
+                ImpactDetector.CAT_STRUCTURAL_THUD -> thuds++
+                ImpactDetector.CAT_SCRAPE_DRAG -> drags++
+                ImpactDetector.CAT_IN_ROOM_NOISE -> inRoom++
+                ImpactDetector.CAT_TONAL_SURGE -> tonal++
+                ImpactDetector.CAT_SLOW_RUMBLE -> rumbles++
+            }
+            if (e.likelyExternal && e.category in setOf(ImpactDetector.CAT_FOOTSTEP_WALK, ImpactDetector.CAT_HEAVY_IMPACT, ImpactDetector.CAT_STRUCTURAL_THUD)) {
+                if (e.peakHz in 20.0..150.0) extPeakHz.add(e.peakHz)
+                extSlabDelta.add(e.slabDeltaDb)
+            } else if (e.category == ImpactDetector.CAT_IN_ROOM_NOISE || e.category == ImpactDetector.CAT_IN_ROOM_WALK) {
+                inRoomSlabDelta.add(e.slabDeltaDb)
+            }
+            val hrT = (e.startMs / 1000L) / 3600L * 3600L
+            byHour.getOrPut(hrT) { ArrayList() }.add(e)
+        }
+
+        val hourly = byHour.map { (hrT, list) ->
+            val extSubPeaks = list.filter { it.likelyExternal }.map { it.peakSubDb }
+            ImpactHourSummary(
+                hourUtc = iso(hrT),
+                startT = hrT,
+                footstepWalks = list.count { it.category == ImpactDetector.CAT_FOOTSTEP_WALK },
+                totalWalkSteps = list.filter { it.category == ImpactDetector.CAT_FOOTSTEP_WALK }.sumOf { it.stepCount },
+                heavyImpacts = list.count { it.category == ImpactDetector.CAT_HEAVY_IMPACT },
+                structuralThuds = list.count { it.category == ImpactDetector.CAT_STRUCTURAL_THUD },
+                scrapeDrags = list.count { it.category == ImpactDetector.CAT_SCRAPE_DRAG },
+                inRoomNoises = list.count { it.category == ImpactDetector.CAT_IN_ROOM_NOISE || it.category == ImpactDetector.CAT_IN_ROOM_WALK },
+                slowRumbles = list.count { it.category == ImpactDetector.CAT_SLOW_RUMBLE },
+                maxPeakSubDb = extSubPeaks.maxOrNull()?.let(::r1),
+            )
+        }
+
+        val topExt = impacts
+            .filter {
+                it.likelyExternal && it.category in setOf(
+                    ImpactDetector.CAT_FOOTSTEP_WALK,
+                    ImpactDetector.CAT_HEAVY_IMPACT,
+                    ImpactDetector.CAT_SCRAPE_DRAG,
+                    ImpactDetector.CAT_STRUCTURAL_THUD,
+                )
+            }
+            .sortedWith(
+                compareByDescending<ImpactDetector.ImpactEvent> {
+                    when (it.category) {
+                        ImpactDetector.CAT_FOOTSTEP_WALK -> 3
+                        ImpactDetector.CAT_HEAVY_IMPACT -> 2
+                        ImpactDetector.CAT_SCRAPE_DRAG -> 1
+                        else -> 0
+                    }
+                }.thenByDescending { it.deltaSubDb },
+            )
+            .take(25)
+            .sortedBy { it.startMs }
+
+        return ImpactAnalysis(
+            source = source,
+            totalDetected = impacts.size,
+            footstepWalks = walks,
+            totalWalkSteps = walkSteps,
+            inRoomWalks = inRoomWalks,
+            heavyImpacts = heavy,
+            structuralThuds = thuds,
+            scrapeDrags = drags,
+            inRoomNoises = inRoom,
+            tonalSurgesFiltered = tonal,
+            slowRumbles = rumbles,
+            estimatedSlabResonanceHz = if (extPeakHz.size >= 3) r1(median(extPeakHz)) else null,
+            medianExternalSlabDeltaDb = if (extSlabDelta.isNotEmpty()) r1(median(extSlabDelta)) else null,
+            medianInRoomSlabDeltaDb = if (inRoomSlabDelta.isNotEmpty()) r1(median(inRoomSlabDelta)) else null,
+            hourlyBreakdown = hourly,
+            topExternalEvents = topExt,
+        )
+    }
+
     private fun buildSummary(
         bands: List<BandAnalysis>,
         shifts: List<BaselineShift>,
         clusters: List<FreqCluster>,
+        impacts: ImpactAnalysis?,
     ): List<String> {
         val out = ArrayList<String>()
         // 1. Segnali ON/OFF netti, cicli periodici e grandi episodi continui (>= 30 min)
@@ -1001,6 +1229,20 @@ object SessionAnalyzer {
             for (g in b.glitches.filter { it.description.contains("inversione") }.take(2)) {
                 out.add("${b.label}: ${g.description}")
             }
+        }
+        // 5. Impatti strutturali e camminate (zero WAV)
+        if (impacts != null && (impacts.footstepWalks > 0 || impacts.heavyImpacts > 0 || impacts.scrapeDrags > 0)) {
+            val parts = ArrayList<String>()
+            if (impacts.footstepWalks > 0) parts.add("${impacts.footstepWalks} camminate da solaio (${impacts.totalWalkSteps} passi)")
+            if (impacts.heavyImpacts > 0) parts.add("${impacts.heavyImpacts} botti/porte forti")
+            if (impacts.scrapeDrags > 0) parts.add("${impacts.scrapeDrags} trascinamenti")
+            val resTxt = impacts.estimatedSlabResonanceHz?.let { " · risonanza solaio ~${it} Hz" } ?: ""
+            val filtTxt = buildList {
+                if (impacts.inRoomNoises + impacts.inRoomWalks > 0) add("${impacts.inRoomNoises + impacts.inRoomWalks} in stanza")
+                if (impacts.tonalSurgesFiltered > 0) add("${impacts.tonalSurgesFiltered} spunti motore")
+            }.takeIf { it.isNotEmpty() }?.joinToString(", ")?.let { " · scartati: $it" } ?: ""
+            val tag = if (impacts.source == "realtime_20ms") "Impatti/Passi" else "Impatti (stima 1 Hz)"
+            out.add("$tag: ${parts.joinToString(", ")}$resTxt$filtTxt")
         }
         return out.take(MAX_SUMMARY_BULLETS)
     }

@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  RELEASE_VERSION: v1.4.2
+  RELEASE_VERSION: v1.5.0
   KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
   KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
 
@@ -73,7 +73,7 @@ jobs:
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
-          name: "${{ github.ref_name }} — Fix interruzione giornaliera da Android Auto Backup"
+          name: "${{ github.ref_name }} — Rilevatore zero-WAV di passi, impatti e risonanza solaio"
           generate_release_notes: true
           files: lowfreqhunter.apk
 

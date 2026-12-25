@@ -97,6 +97,9 @@ data class SampleData(
     val vibDb: Double?,             // canale V (dB rel 1 g), null se disattivo
     val battPct: Int?,              // livello batteria
     val prom: Map<String, Double> = emptyMap(), // prominenza tonale per banda (dB)
+    val subDb: Double? = null,      // banda strutturale 20–120 Hz (dBFS)
+    val highDb: Double? = null,     // banda aerea/stanza 500–4000 Hz (dBFS)
+    val crestDb: Double? = null,    // impulsività sub-secondo: picco 20 ms − media 1 s (dB)
 )
 
 /** Statistiche strutturate di un evento pulsante (raffiche ripetute). */

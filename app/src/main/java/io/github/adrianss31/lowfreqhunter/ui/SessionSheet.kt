@@ -77,6 +77,7 @@ import io.github.adrianss31.lowfreqhunter.data.MeasurementContext
 import io.github.adrianss31.lowfreqhunter.data.SessionBundle
 import io.github.adrianss31.lowfreqhunter.data.SettingsRepo
 import io.github.adrianss31.lowfreqhunter.data.deleteSessionData
+import io.github.adrianss31.lowfreqhunter.dsp.ImpactDetector
 import io.github.adrianss31.lowfreqhunter.engine.Channels
 import io.github.adrianss31.lowfreqhunter.engine.EventKind
 import io.github.adrianss31.lowfreqhunter.engine.NightEngine
@@ -386,6 +387,50 @@ private fun SessionBody(b: SessionBundle, settings: AppSettings, live: Boolean) 
             }
         }
 
+        // ── impatti & calpestio (zero WAV) ─────────────────────────────────
+        val impAn = an?.impactAnalysis
+        if (impAn != null && (impAn.footstepWalks > 0 || impAn.heavyImpacts > 0 || impAn.scrapeDrags > 0 || impAn.structuralThuds > 0)) {
+            LightCard(bg = Lfh.Key, gap = 4.dp) {
+                Mono(
+                    if (impAn.source == "realtime_20ms") "IMPATTI & CALPESTIO · 20 MS (ZERO WAV)"
+                    else "IMPATTI & COLPI · STIMA 1 HZ",
+                    size = 9.sp, color = Lfh.OrangeInk, weight = FontWeight.SemiBold,
+                )
+                val statsLine = buildList {
+                    if (impAn.footstepWalks > 0) add("${impAn.footstepWalks} camminate (${impAn.totalWalkSteps} passi)")
+                    if (impAn.heavyImpacts > 0) add("${impAn.heavyImpacts} botti/porte")
+                    if (impAn.scrapeDrags > 0) add("${impAn.scrapeDrags} trascinamenti")
+                    if (impAn.structuralThuds > 0) add("${impAn.structuralThuds} colpi lievi")
+                }.joinToString(" · ")
+                if (statsLine.isNotEmpty()) Sans(statsLine, size = 13.sp, weight = FontWeight.SemiBold)
+                val metaLine = buildList {
+                    impAn.estimatedSlabResonanceHz?.let { add("Solaio ~${it.toInt()} Hz") }
+                    impAn.medianExternalSlabDeltaDb?.let { add("Filtro muro +${it} dB") }
+                    val filt = impAn.inRoomNoises + impAn.inRoomWalks
+                    if (filt > 0) add("$filt in stanza")
+                    if (impAn.tonalSurgesFiltered > 0) add("${impAn.tonalSurgesFiltered} spunti motore")
+                }.joinToString(" · ")
+                if (metaLine.isNotEmpty()) Mono(metaLine, size = 9.sp, color = Lfh.InkDim, spacing = 0.04.em)
+                impAn.topExternalEvents.take(6).forEach { ev ->
+                    val tag = when (ev.category) {
+                        ImpactDetector.CAT_FOOTSTEP_WALK -> "PASSI ${ev.stepCount}×"
+                        ImpactDetector.CAT_HEAVY_IMPACT -> "BOTTO"
+                        ImpactDetector.CAT_SCRAPE_DRAG -> "TRASCIN."
+                        else -> "COLPO"
+                    }
+                    val detail = buildString {
+                        if (ev.category == ImpactDetector.CAT_FOOTSTEP_WALK && ev.cadenceHz != null) {
+                            append("${"%.1f".format(ev.cadenceHz)}/s · ")
+                        }
+                        append("${fmtDb(ev.peakSubDb)} (Δ+${ev.deltaSubDb.toInt()} dB)")
+                        append(" · muro ${if (ev.slabDeltaDb >= 0) "+" else ""}${ev.slabDeltaDb.toInt()} dB")
+                        append(" · ${ev.peakHz.toInt()} Hz · ${ev.confidencePct}%")
+                    }
+                    DiaryRow(fmtClockShort(ev.startMs), tag, Lfh.OrangeInk, detail) { jumpTo(ev.startMs / 1000L, 180L) }
+                }
+            }
+        }
+
         // ── bande + revisione soglia ───────────────────────────────────────
         LightCard(bg = Lfh.Key, padV = 4.dp) {
             Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -552,6 +597,11 @@ private fun SessionBody(b: SessionBundle, settings: AppSettings, live: Boolean) 
                 }
                 TextKey("CSV CAMPIONI", Modifier.weight(1f).height(46.dp)) {
                     export("${base}_campioni.csv", "text/csv") { Exporter.samplesCsv(b).toByteArray() }
+                }
+                if (b.impacts.isNotEmpty()) {
+                    TextKey("CSV IMPATTI", Modifier.weight(1f).height(46.dp)) {
+                        export("${base}_impatti.csv", "text/csv") { Exporter.impactsCsv(b).toByteArray() }
+                    }
                 }
             }
         }

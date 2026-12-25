@@ -1542,6 +1542,10 @@
               `/api/session/${encodeURIComponent(s.id)}/eventi.csv`,
             ),
             makeDownloadChip(
+              "IMPATTI (.CSV)",
+              `/api/session/${encodeURIComponent(s.id)}/impatti.csv`,
+            ),
+            makeDownloadChip(
               "SPETTROGRAMMA (.CSV)",
               `/api/session/${encodeURIComponent(s.id)}/spettrogramma.csv`,
             ),

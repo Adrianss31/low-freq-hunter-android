@@ -14,6 +14,7 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import io.github.adrianss31.lowfreqhunter.dsp.ImpactDetector
 import io.github.adrianss31.lowfreqhunter.engine.Channels
 import io.github.adrianss31.lowfreqhunter.engine.EngineCfg
 import io.github.adrianss31.lowfreqhunter.engine.NightEngine
@@ -45,6 +46,7 @@ class SessionBundle(
     val markers: List<MarkerEntity>,
     val slices: List<SliceEntity>,
     val clips: List<ClipEntity>,
+    val impacts: List<ImpactEntity> = emptyList(),
 ) {
     val levels: List<Map<String, Double>> by lazy {
         samples.map { runCatching { jsonLenient.decodeFromString<Map<String, Double>>(it.lvJson) }.getOrDefault(emptyMap()) }
@@ -60,11 +62,25 @@ class SessionBundle(
     fun analyzerSamples(): List<SessionAnalyzer.Sample> =
         samples.indices.map { i ->
             val s = samples[i]
-            SessionAnalyzer.Sample(s.t, levels[i], s.ref, s.domHz, s.vibDb, prominences[i])
+            SessionAnalyzer.Sample(s.t, levels[i], s.ref, s.domHz, s.vibDb, prominences[i], s.subDb, s.highDb, s.crestDb)
         }
 
+    fun impactEvents(): List<ImpactDetector.ImpactEvent> = impacts.map { e ->
+        ImpactDetector.ImpactEvent(
+            startMs = e.startMs, endMs = e.endMs, durationMs = e.durationMs,
+            category = e.category, confidencePct = e.confidencePct, likelyExternal = e.likelyExternal,
+            peakSubDb = e.peakSubDb, deltaSubDb = e.deltaSubDb, deltaMidDb = e.deltaMidDb, deltaHighDb = e.deltaHighDb,
+            slabDeltaDb = e.slabDeltaDb, slabRatioDb = e.slabRatioDb,
+            attackMs = e.attackMs, decayMs = e.decayMs,
+            peakHz = e.peakHz, centroidHz = e.centroidHz, tonalityDb = e.tonalityDb,
+            flatness = e.flatness, subEnergyPct = e.subEnergyPct,
+            stepCount = e.stepCount, cadenceHz = e.cadenceHz, stepIntervalMs = e.stepIntervalMs,
+            stepJitterMs = e.stepJitterMs, vibPeakDb = e.vibPeakDb,
+        )
+    }
+
     val analysis: SessionAnalyzer.SessionAnalysis by lazy {
-        SessionAnalyzer.analyze(analyzerSamples(), cfg)
+        SessionAnalyzer.analyze(analyzerSamples(), cfg, impactEvents())
     }
 
     /** Canali con corsia in timeline: bande attive nella sessione + V se presente. */
@@ -89,6 +105,7 @@ class SessionBundle(
                 markers = dao.markers(id),
                 slices = dao.slices(id),
                 clips = dao.clips(id),
+                impacts = dao.impacts(id),
             )
         }
     }
@@ -131,12 +148,15 @@ object Exporter {
     fun samplesCsv(b: SessionBundle): String {
         val bands = b.cfg.bands
         val hasProm = b.prominences.any { it.isNotEmpty() }
+        val hasSub = b.samples.any { it.subDb != null }
         val sb = StringBuilder("t_iso,t_epoch_s")
         for (band in bands) sb.append(",band_${band.id}_${band.center.toInt()}hz_dbfs")
         if (hasProm) {
             for (band in bands) sb.append(",prom_${band.id}_${band.center.toInt()}hz_db")
         }
-        sb.append(",broadband_20_500_dbfs,dominant_hz,vib_db_rel_g,battery_pct\n")
+        sb.append(",broadband_20_500_dbfs,dominant_hz,vib_db_rel_g,battery_pct")
+        if (hasSub) sb.append(",sub_20_120_dbfs,high_500_4000_dbfs,impact_crest_db")
+        sb.append("\n")
         b.samples.forEachIndexed { i, s ->
             sb.append("${isoUtc(s.t)},${s.t}")
             val lv = b.levels[i]
@@ -146,7 +166,33 @@ object Exporter {
                 for (band in bands) sb.append(",${pr[band.id]?.let { "%.1f".format(Locale.US, it) } ?: ""}")
             }
             sb.append(",${"%.2f".format(Locale.US, s.ref)},${s.domHz}")
-            sb.append(",${s.vibDb?.let { "%.2f".format(Locale.US, it) } ?: ""},${s.battPct ?: ""}\n")
+            sb.append(",${s.vibDb?.let { "%.2f".format(Locale.US, it) } ?: ""},${s.battPct ?: ""}")
+            if (hasSub) {
+                sb.append(",${s.subDb?.let { "%.2f".format(Locale.US, it) } ?: ""}")
+                sb.append(",${s.highDb?.let { "%.2f".format(Locale.US, it) } ?: ""}")
+                sb.append(",${s.crestDb?.let { "%.1f".format(Locale.US, it) } ?: ""}")
+            }
+            sb.append("\n")
+        }
+        return sb.toString()
+    }
+
+    fun impactsCsv(b: SessionBundle): String {
+        val sb = StringBuilder(
+            "start_iso,end_iso,start_epoch_ms,duration_ms,category,confidence_pct,likely_external," +
+                "step_count,cadence_hz,step_interval_ms,step_jitter_ms," +
+                "peak_sub_dbfs,delta_sub_db,delta_mid_db,delta_high_db,slab_delta_db,slab_ratio_db," +
+                "attack_ms,decay_ms,peak_hz,centroid_hz,tonality_db,flatness,sub_energy_pct,vib_peak_db\n",
+        )
+        for (e in b.impacts.sortedBy { it.startMs }) {
+            sb.append("${isoUtc(e.startMs / 1000)},${isoUtc(e.endMs / 1000)},${e.startMs},${e.durationMs},")
+            sb.append("${e.category},${e.confidencePct},${e.likelyExternal},")
+            sb.append("${e.stepCount},${e.cadenceHz?.let { "%.2f".format(Locale.US, it) } ?: ""},${e.stepIntervalMs ?: ""},${e.stepJitterMs ?: ""},")
+            sb.append("${"%.2f".format(Locale.US, e.peakSubDb)},${"%.1f".format(Locale.US, e.deltaSubDb)},${"%.1f".format(Locale.US, e.deltaMidDb)},${"%.1f".format(Locale.US, e.deltaHighDb)},")
+            sb.append("${"%.1f".format(Locale.US, e.slabDeltaDb)},${"%.1f".format(Locale.US, e.slabRatioDb)},")
+            sb.append("${e.attackMs},${e.decayMs},${"%.1f".format(Locale.US, e.peakHz)},${"%.1f".format(Locale.US, e.centroidHz)},")
+            sb.append("${"%.1f".format(Locale.US, e.tonalityDb)},${"%.2f".format(Locale.US, e.flatness)},${"%.1f".format(Locale.US, e.subEnergyPct)},")
+            sb.append("${e.vibPeakDb?.let { "%.2f".format(Locale.US, it) } ?: ""}\n")
         }
         return sb.toString()
     }

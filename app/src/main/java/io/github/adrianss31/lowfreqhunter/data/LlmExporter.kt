@@ -103,6 +103,7 @@ object LlmExporter {
                         b.slices.forEach { append(csv(iso(it.t), it.bins.joinToString(" ") { x -> (x.toInt() and 255).toString() })) }
                     }.toByteArray())
                     if (raw) entry("sessioni/$id/campioni.csv", Exporter.samplesCsv(b).toByteArray())
+                    if (b.impacts.isNotEmpty()) entry("sessioni/$id/impatti.csv", Exporter.impactsCsv(b).toByteArray())
                     val clipManifest = buildJsonArray {
                         // Selection is deterministic and disclosed, never claimed exhaustive.
                         val selected = if (audio) b.clips.sortedBy { it.t }.take(3).map { it.id }.toSet() else emptySet()
@@ -154,6 +155,8 @@ object LlmExporter {
                         })
                         put("auto_analysis_file", "sessioni/$id/analisi.json")
                         put("auto_analysis_summary", JsonArray(analysis.summaryBullets.map { JsonPrimitive(it) }))
+                        put("impacts_count", b.impacts.size)
+                        if (b.impacts.isNotEmpty()) put("impacts_file", "sessioni/$id/impatti.csv")
                         put("config", parse(b.session.cfgJson)); put("context", parse(b.session.contextJson)); put("device", parse(b.session.deviceJson))
                         put("timezone_for_hourly_table", zone.id); put("timezone_recorded", zoneName != null)
                         put("clips", clipManifest)
@@ -191,13 +194,15 @@ object LlmExporter {
            - `bands`: quantili, prominenza tonale (`promP50Db`/`promP95Db`), bimodalità ON/OFF (`autoThresholdDb`), fasi continue (`steadyEpisodes` con `medianPromDb` e `medianDomHz`), cicli periodici lunghi con pause/inversioni (`periodicCycles`, es. 102 s ON / 4 s OFF / 10 s ON / 4 s OFF ogni 121 s), treni di impulsi brevi (`pulseTrains` con periodo da regressione sui centroidi energetici, jitter, duty cycle e `crossBandDeltaDb` phase-folded) e brevi interruzioni isolate (`glitches`).
            - `baselineShifts`: cambi permanenti di baseline su bande secondarie sincronizzati con la fine di un episodio (indizio di un secondo componente nella stessa macchina, es. ventola separata).
            - `dominantClusters`: cluster della frequenza dominante con flag `mainsHarmonicHz` (50/100/150/200 Hz) e `diffuse` (dispersione ampia = rumore di fondo, non motore tonale).
-        3. `eventi.csv`, `annotazioni.csv`, `ricorrenze.csv`, `sessioni/<id>/andamento.csv`, `spettrogramma.csv` e (se incluso) `campioni.csv`.
+           - `impactAnalysis`: analisi automatica zero-WAV di passi, botte/porte, trascinamenti e rumori interni (da motore sub-secondo 20 ms `realtime_20ms` nelle versioni >=1.5, oppure stima `fallback_1hz` su sessioni precedenti) con risonanza del solaio stimata (`estimatedSlabResonanceHz`), riepilogo orario e lista degli impatti strutturali principali.
+        3. `eventi.csv`, `annotazioni.csv`, `ricorrenze.csv`, `sessioni/<id>/andamento.csv`, `spettrogramma.csv`, `impatti.csv` (se presente) e (se incluso) `campioni.csv`.
 
         ## Vincoli fisici e DSP da rispettare (evita falsi ragionamenti)
         - Audio in dBFS (non calibrati in dB SPL); vibrazioni in dB relativi a 1 g (unità diverse, non confrontarle).
         - La FFT è a `fft_size` campioni @ `sample_rate` (tipicamente finestra ~0,68 s, ~1,46 Hz/bin con interpolazione parabolica) con `smoothing_night` per bin e aggregazione di potenza al secondo: rampe di avviamento <= 1 s appaiono come gradini netti nei campioni 1 Hz.
         - Un cluster di `dominant_hz` con `diffuse: true` (std > 0,8 Hz) a livello di fondo non indica un motore asincrono con scorrimento, ma rumore ambientale 1/f o ronzio di rete debole.
-        - `campioni.csv` include la frequenza esatta nel nome colonna (`band_A_50hz_dbfs`) e, dove disponibile, la prominenza tonale (`prom_A_50hz_db` = picco in banda meno mediana spalle laterali: alto sui toni puri, basso su rumori broadband).
+        - `campioni.csv` include la frequenza esatta nel nome colonna (`band_A_50hz_dbfs`), la prominenza tonale (`prom_A_50hz_db` = picco in banda meno mediana spalle laterali) e, dalle versioni >=1.5, tre metriche sub-secondo zero-WAV: `sub_20_120_dbfs` (banda strutturale/solaio 20–120 Hz), `high_500_4000_dbfs` (banda aerea/stanza 500–4000 Hz) e `impact_crest_db` (picco 20 ms − media 1 s su 20–120 Hz: alto sui colpi secchi, basso su motori/traffico).
+        - `impatti.csv` (versioni >=1.5): ogni transiente rilevato a 20 ms viene classificato senza audio WAV usando `slab_delta_db = delta_sub_db - delta_high_db` (alto positivo = filtrato dal solaio/muro; vicino a 0 o negativo = rumore nato in stanza), `attack_ms`/`decay_ms`, FFT breve 85 ms (`peak_hz`, `centroid_hz`, `tonality_db`, `flatness`, `sub_energy_pct`) e cadenza di camminata (`footstep_walk` vs `in_room_walk`, `heavy_impact`, `structural_thud`, `scrape_drag`, `in_room_noise`, `tonal_surge`, `slow_rumble`). Usa `tonal_surge` e `in_room_noise` per escludere spunti di frigoriferi/motori e rumori interni alla stanza.
         - `sample_seconds = 0` o celle vuote indicano dati mancanti, NON silenzio. Considera i gap e le sessioni recuperate.
         - `comparison_group` identifica configurazione, contesto, dispositivo e sorgente uguali.
         - `spettrogramma.csv`: 64 celle lineari tra 20 e 200 Hz, byte 0..255 convertibile in dB come `-110 + byte*90/255`; medie su ~30 s.
