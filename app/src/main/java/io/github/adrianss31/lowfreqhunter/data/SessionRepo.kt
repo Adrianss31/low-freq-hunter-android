@@ -49,7 +49,19 @@ class SessionRecorder(
     private val writes = Channel<suspend () -> Unit>(capacity = Channel.UNLIMITED)
     private val sampleBuf = ArrayList<SampleEntity>()
     private var lastFlushMs = System.currentTimeMillis()
-    @Volatile private var impactsStored = 0
+    // Quote separate per categoria così i rumori diurni in stanza o il traffico
+    // non esauriscono mai lo spazio destinato a passi e impatti dal solaio.
+    @Volatile private var externalImpactsStored = 0
+    @Volatile private var tonalSurgesStored = 0
+    @Volatile private var inRoomNoiseSeen = 0
+    @Volatile private var inRoomNoiseStored = 0
+
+    companion object {
+        const val MAX_EXTERNAL_IMPACTS = 4000
+        const val MAX_TONAL_SURGES = 1000
+        const val IN_ROOM_FULL_DETAIL_LIMIT = 400
+        const val MAX_IN_ROOM_STORED = 800
+    }
 
     private var session = resume?.copy(endedAt = null) ?: SessionEntity(
         id = sessionId,
@@ -174,8 +186,27 @@ class SessionRecorder(
     }
 
     fun addImpact(ev: ImpactDetector.ImpactEvent) {
-        if (closed || impactsStored >= 4000) return
-        impactsStored++
+        if (closed) return
+        when (ev.category) {
+            ImpactDetector.CAT_IN_ROOM_NOISE -> {
+                inRoomNoiseSeen++
+                if (inRoomNoiseStored >= MAX_IN_ROOM_STORED) return
+                // Primi 400 eventi 1:1 (copre un'intera notte); oltre, campiona 1 ogni 10
+                // così il giorno da 12 ore resta leggibile senza saturare il DB.
+                if (inRoomNoiseSeen > IN_ROOM_FULL_DETAIL_LIMIT && (inRoomNoiseSeen - IN_ROOM_FULL_DETAIL_LIMIT) % 10 != 0) {
+                    return
+                }
+                inRoomNoiseStored++
+            }
+            ImpactDetector.CAT_TONAL_SURGE -> {
+                if (tonalSurgesStored >= MAX_TONAL_SURGES) return
+                tonalSurgesStored++
+            }
+            else -> {
+                if (externalImpactsStored >= MAX_EXTERNAL_IMPACTS) return
+                externalImpactsStored++
+            }
+        }
         val entity = ImpactEntity(
             id = UUID.randomUUID().toString(),
             sessionId = sessionId,

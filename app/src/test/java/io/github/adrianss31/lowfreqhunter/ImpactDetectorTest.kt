@@ -195,6 +195,104 @@ class ImpactDetectorTest {
     }
 
     @Test
+    fun rejectsPillowCloseMicThumpAsInRoomAndDistinguishesSoftVsHeavyThud() {
+        val events = ArrayList<ImpactDetector.ImpactEvent>()
+        val det = ImpactDetector(sr) { events.add(it) }
+        val rng = Random(152)
+        var lpState = 0.0
+        val alpha = 2.0 * PI * 70.0 / (2.0 * PI * 70.0 + sr)
+        feed(det, 22.0) { _, t ->
+            val white = rng.nextGaussian()
+            lpState += alpha * (white - lpState)
+            var x = lpState * 0.00020 + white * 0.000018 // fondo silenzioso ~ -87 dBFS sub, -96 dBFS high
+            // t = 5.0 s: colpo su cuscino/materasso vicino al microfono (sub +24 dB ma anche high +18 dB)
+            x += slabThud(t - 5.0, 0.0032) + inRoomHighBurst(t - 5.0, 0.00065)
+            // t = 11.0 s: piccolo tonfo strutturale morbido (~ -73 dBFS, dSub ~ 12-13 dB) -> structural_thud
+            x += slabThud(t - 11.0, 0.0008)
+            // t = 17.0 s: vero botto/porta forte da solaio (~ -56 dBFS, zero high) -> heavy_impact
+            x += slabThud(t - 17.0, 0.006)
+            x
+        }
+        val at5 = events.filter { it.startMs in 1_700_000_004_000L..1_700_000_006_500L }
+        val at11 = events.filter { it.startMs in 1_700_000_010_000L..1_700_000_012_500L }
+        val at17 = events.filter { it.startMs in 1_700_000_016_000L..1_700_000_018_500L }
+        assertTrue("Pillow/mattress thump with strong high band must be in_room_noise, got: $at5",
+            at5.isNotEmpty() && at5.all { it.category == ImpactDetector.CAT_IN_ROOM_NOISE && !it.likelyExternal })
+        assertTrue("Soft structural thud should stay structural_thud (not heavy_impact), got: $at11",
+            at11.any { it.category == ImpactDetector.CAT_STRUCTURAL_THUD && it.likelyExternal } &&
+                at11.none { it.category == ImpactDetector.CAT_HEAVY_IMPACT })
+        assertTrue("Loud slab bang must be heavy_impact, got: $at17",
+            at17.any { it.category == ImpactDetector.CAT_HEAVY_IMPACT && it.likelyExternal })
+    }
+
+    @Test
+    fun absorbsVehicleTonalTailFragmentsWithinWindow() {
+        val events = ArrayList<ImpactDetector.ImpactEvent>()
+        val det = ImpactDetector(sr) { events.add(it) }
+        val rng = Random(314)
+        var lpState = 0.0
+        val alpha = 2.0 * PI * 70.0 / (2.0 * PI * 70.0 + sr)
+        feed(det, 14.0) { _, t ->
+            val white = rng.nextGaussian()
+            lpState += alpha * (white - lpState)
+            var x = lpState * 0.00018 + white * 0.000015
+            // t = 4.0..4.4 s: passaggio motore fortemente tonale a 62 Hz (ancora tonal_surge)
+            if (t in 4.0..4.4) x += 0.0025 * sin(2.0 * PI * 62.0 * t)
+            // t = 6.2..6.5 s: coda meno pura dello stesso mezzo (60 Hz + un po' di rumore banda bassa)
+            if (t in 6.2..6.5) x += 0.0014 * sin(2.0 * PI * 60.0 * t) + 0.0005 * sin(2.0 * PI * 52.0 * t)
+            x
+        }
+        val tonals = events.filter { it.category == ImpactDetector.CAT_TONAL_SURGE }
+        assertTrue("Expected both main pass and tail absorbed as tonal_surge, got: $events",
+            tonals.size >= 2 && events.none { it.likelyExternal })
+    }
+
+    @Test
+    fun inRoomNoiseFloodDoesNotStarveExternalImpactsInRecorder() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val dao = LfhDb.get(ctx).dao()
+        val cfg = EngineCfg(bands = listOf(BandCfg("A", center = 50.0, width = 5.0, thr = -80.0)))
+        val recorder = SessionRecorder(
+            dao = dao,
+            scope = this,
+            cfg = cfg,
+            sampleRate = 48000,
+            binHz = 1.46,
+            audioSource = "UNPROCESSED",
+            labelPrefix = "TestBudget",
+        )
+        val inRoomEv = ImpactDetector.ImpactEvent(
+            startMs = 1000L, endMs = 1100L, durationMs = 100L,
+            category = ImpactDetector.CAT_IN_ROOM_NOISE, confidencePct = 85, likelyExternal = false,
+            peakSubDb = -70.0, deltaSubDb = 12.0, deltaMidDb = 15.0, deltaHighDb = 20.0,
+            slabDeltaDb = -8.0, slabRatioDb = -2.0, attackMs = 40, decayMs = 40,
+            peakHz = 90.0, centroidHz = 450.0, tonalityDb = 6.0, flatness = 0.4, subEnergyPct = 30.0,
+        )
+        // Simula 1500 rumori diurni in stanza (più del limite 1:1 di 400)
+        for (i in 0 until 1500) {
+            recorder.addImpact(inRoomEv.copy(startMs = 1000L + i * 1000L, endMs = 1100L + i * 1000L))
+        }
+        // Poi arriva una camminata reale dal solaio nel pomeriggio: DEVE essere salvata!
+        val walkEv = ImpactDetector.ImpactEvent(
+            startMs = 2_000_000L, endMs = 2_002_000L, durationMs = 2000L,
+            category = ImpactDetector.CAT_FOOTSTEP_WALK, confidencePct = 90, likelyExternal = true,
+            peakSubDb = -64.0, deltaSubDb = 18.0, deltaMidDb = 8.0, deltaHighDb = 1.2,
+            slabDeltaDb = 16.8, slabRatioDb = 24.0, attackMs = 60, decayMs = 80,
+            peakHz = 50.0, centroidHz = 70.0, tonalityDb = 8.0, flatness = 0.35, subEnergyPct = 88.0,
+            stepCount = 4, cadenceHz = 1.8, stepIntervalMs = 555, stepJitterMs = 25,
+        )
+        recorder.addImpact(walkEv)
+        recorder.closeAndJoin()
+
+        val saved = dao.impacts(recorder.sessionId)
+        val savedInRoom = saved.count { it.category == ImpactDetector.CAT_IN_ROOM_NOISE }
+        val savedWalks = saved.count { it.category == ImpactDetector.CAT_FOOTSTEP_WALK }
+        assertEquals("External walk must still be saved after 1500 in_room_noise events", 1, savedWalks)
+        assertEquals("Expected 400 full-detail + 110 downsampled (1:10) in_room_noise", 510, savedInRoom)
+        deleteSessionData(dao, recorder.sessionId)
+    }
+
+    @Test
     fun migration5To6AndDossierImpactsExportWork() = runBlocking {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val helper = FrameworkSQLiteOpenHelperFactory().create(

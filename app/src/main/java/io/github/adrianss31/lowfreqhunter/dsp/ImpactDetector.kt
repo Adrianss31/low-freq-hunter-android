@@ -56,6 +56,7 @@ class ImpactDetector(
         private const val WALK_MIN_GAP_MS = 300L
         private const val WALK_MAX_GAP_MS = 1150L
         private const val WALK_FLUSH_MS = 1350L
+        private const val TONAL_TAIL_WINDOW_MS = 4000L
     }
 
     /** Riepilogo 1 s per le nuove colonne di campioni.csv (sempre aggiornato). */
@@ -215,6 +216,8 @@ class ImpactDetector(
 
     private var active: ActiveImpact? = null
     private var lastTriggerMs = Long.MIN_VALUE
+    private var lastTonalAnchorEndMs = Long.MIN_VALUE
+    private var lastTonalAnchorHz = 0.0
     private val walkBuffer = ArrayList<RawTransient>()
 
     /** Elabora un blocco PCM consegnato da CaptureEngine terminante a [chunkEndMs]. */
@@ -288,6 +291,8 @@ class ImpactDetector(
         preSub.fill(-110.0); preMs.fill(0L); preIdx = 0
         active = null
         lastTriggerMs = Long.MIN_VALUE
+        lastTonalAnchorEndMs = Long.MIN_VALUE
+        lastTonalAnchorHz = 0.0
         walkBuffer.clear()
         synchronized(secLock) {
             secSubLinSum = 0.0; secHighLinSum = 0.0
@@ -545,10 +550,9 @@ class ImpactDetector(
         )
 
         // Candidato a far parte di una sequenza di passi?
-        val isTonalBurst = tr.spec.peakHz >= 32.0 && (
-            (tr.spec.tonalityDb >= 15.0 && tr.spec.flatness < 0.09 && tr.spec.subEnergyPct >= 60.0) ||
-                (tr.spec.tonalityDb >= 20.0 && tr.spec.subEnergyPct >= 65.0)
-            )
+        val isStrongTonal = isStrongTonalBurst(tr.spec)
+        val isTonalTail = isTonalTailFragment(tr, isInRoomSingle(tr))
+        val isTonalBurst = isStrongTonal || isTonalTail
         val isStepCandidate = tr.durationMs <= 680L &&
             tr.attackMs <= 180 &&
             tr.deltaSubDb >= 8.0 &&
@@ -619,8 +623,11 @@ class ImpactDetector(
         val vibPeak = steps.mapNotNull { it.vibPeakDb }.maxOrNull()
 
         // Distinzione critica: passi filtrati dal solaio/muro (vicini) vs passi nella tua stanza
-        val isExternalSlab = (slabDelta >= 4.0 && medSubPct >= 52.0) ||
-            (slabDelta >= 6.0 && medCentroid <= 210.0)
+        val closeMicHigh = medDeltaHigh >= 13.0 && medPeakHigh >= -84.0 && slabDelta < 10.0
+        val isExternalSlab = !closeMicHigh && (
+            (slabDelta >= 4.0 && medSubPct >= 52.0) ||
+                (slabDelta >= 6.0 && medCentroid <= 210.0)
+            )
         val category = if (isExternalSlab) CAT_FOOTSTEP_WALK else CAT_IN_ROOM_WALK
 
         // Scoring di confidenza trasparente (50..98)
@@ -664,26 +671,65 @@ class ImpactDetector(
         )
     }
 
+    private fun isInRoomSingle(tr: RawTransient): Boolean {
+        val slabDelta = tr.deltaSubDb - tr.deltaHighDb
+        val sp = tr.spec
+        // Colpi/sfregamenti su cuscino o materasso vicini al microfono: alta banda 500–4000 Hz
+        // nonostante un forte sub locale, che attraverso un solaio in cemento verrebbe attenuata.
+        val closeMicPillowHit = tr.deltaHighDb >= 14.0 && tr.peakHighDb >= -84.0 && slabDelta < 12.0
+        return closeMicPillowHit ||
+            (tr.deltaHighDb >= 6.0 && tr.peakHighDb >= -90.0 && slabDelta < 4.0) ||
+            (sp.centroidHz >= 320.0 && sp.subEnergyPct < 45.0)
+    }
+
+    private fun isStrongTonalBurst(sp: SpectralFeatures): Boolean {
+        // Richiede peakHz >= 32 Hz per escludere il bordo sub-sonico (~23 Hz)
+        return sp.peakHz >= 32.0 && (
+            (sp.tonalityDb >= 15.0 && sp.flatness < 0.09 && sp.subEnergyPct >= 60.0) ||
+                (sp.tonalityDb >= 20.0 && sp.subEnergyPct >= 65.0)
+            )
+    }
+
+    private fun isTonalTailFragment(tr: RawTransient, isInRoom: Boolean): Boolean {
+        if (isInRoom || lastTonalAnchorEndMs == Long.MIN_VALUE) return false
+        val dt = tr.onsetMs - lastTonalAnchorEndMs
+        if (dt < -500L || dt > TONAL_TAIL_WINDOW_MS) return false
+        val sp = tr.spec
+        val slabDelta = tr.deltaSubDb - tr.deltaHighDb
+        return sp.peakHz >= 32.0 &&
+            abs(sp.peakHz - lastTonalAnchorHz) <= 18.0 &&
+            sp.tonalityDb >= 11.5 &&
+            sp.subEnergyPct >= 55.0 &&
+            slabDelta >= 5.0
+    }
+
     private fun classifySingle(tr: RawTransient): ImpactEvent {
         val slabDelta = tr.deltaSubDb - tr.deltaHighDb
         val slabRatio = tr.peakSubDb - tr.peakHighDb
         val sp = tr.spec
 
-        val isInRoom = (tr.deltaHighDb >= 6.0 && tr.peakHighDb >= -90.0 && slabDelta < 4.0) ||
-            (sp.centroidHz >= 320.0 && sp.subEnergyPct < 45.0)
-        // Richiede peakHz >= 32 Hz per escludere il bordo sub-sonico (~23 Hz)
-        val isTonal = !isInRoom && sp.peakHz >= 32.0 && (
-            (sp.tonalityDb >= 15.0 && sp.flatness < 0.09 && sp.subEnergyPct >= 60.0) ||
-                (sp.tonalityDb >= 20.0 && sp.subEnergyPct >= 65.0)
+        val isInRoom = isInRoomSingle(tr)
+        val isStrongTonal = !isInRoom && isStrongTonalBurst(sp)
+        val isTonalTail = isTonalTailFragment(tr, isInRoom)
+        val isTonal = isStrongTonal || isTonalTail
+        if (isStrongTonal) {
+            lastTonalAnchorEndMs = tr.endMs
+            lastTonalAnchorHz = sp.peakHz
+        }
+
+        // Botti/porte forti reali: richiede picco assoluto >= -68 dBFS (o salto netto >= +16 dB)
+        // così piccoli tonfi morbidi (-74/-78 dBFS) nel silenzio notturno restano structural_thud.
+        val isHeavyImpact = tr.attackMs <= 140 && tr.durationMs <= 650 && slabDelta >= 5.0 && (
+            (tr.peakSubDb >= -68.0 && tr.deltaSubDb >= 12.5) ||
+                (tr.deltaSubDb >= 16.0 && tr.peakSubDb >= -73.0)
             )
-        val isHeavyImpact = tr.deltaSubDb >= 10.5 && tr.attackMs <= 140 && tr.durationMs <= 650 && slabDelta >= 4.0
         val isSlowRumble = tr.attackMs >= 220 && tr.durationMs >= 700 && tr.deltaSubDb < 16.0
         val isScrapeDrag = tr.durationMs >= 450 && tr.deltaMidDb >= 6.5 && slabDelta >= 0.5 &&
             (tr.attackMs >= 100 || tr.durationMs >= 650)
 
         val (category, likelyExternal, conf) = when {
             isInRoom -> Triple(CAT_IN_ROOM_NOISE, false, (60 + max(0.0, tr.deltaHighDb - 5.0) * 2.5 + if (sp.centroidHz > 450) 10 else 0).roundToInt().coerceIn(55, 95))
-            isTonal -> Triple(CAT_TONAL_SURGE, false, (65 + (sp.tonalityDb - 14.0) * 2.0).roundToInt().coerceIn(60, 96))
+            isTonal -> Triple(CAT_TONAL_SURGE, false, (65 + max(0.0, sp.tonalityDb - 14.0) * 2.0).roundToInt().coerceIn(60, 96))
             isHeavyImpact -> Triple(
                 CAT_HEAVY_IMPACT,
                 true,
